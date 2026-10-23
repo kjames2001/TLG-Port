@@ -38,13 +38,22 @@ pub fn parse_addr(s: &str) -> Result<u64, String> {
 /// Committed, readable host memory outside the guest range (the title's
 /// heap objects come from tlg's allocator), for reading only.
 fn host_readable(addr: u64, len: u64) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     if addr < 0x10000 || len == 0 {
         return false;
     }
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && mbi.Protect & 0xEE != 0 && addr + len <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0 && mbi.Protect & 0xEE != 0 && addr + len <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (Committed range containing the whole of [addr, addr+len), with a
+        // non-zero (not PROT_NONE) protection and readable.)
+        crate::os::vm::query(addr).map(|(s, e, p)| p != 0 && e >= addr + len).unwrap_or(false) && crate::os::vm::readable(addr, len)
+    }
 }
 
 fn readable(addr: u64, len: u64) -> bool {
@@ -97,19 +106,32 @@ pub fn poke(expr: &str, words: &[String]) -> Result<(), String> {
 /// Writes guest memory, code pages included (made writable for the write;
 /// the instruction cache is flushed afterwards).
 pub fn write_guest(a: u64, bytes: &[u8]) -> Result<(), String> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let len = bytes.len();
-    let mut old = 0u32;
-    unsafe {
-        if VirtualProtect(a as _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(format!("VirtualProtect({a:#x}) failed"));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut old = 0u32;
+        unsafe {
+            if VirtualProtect(a as _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err(format!("VirtualProtect({a:#x}) failed"));
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, len);
+            let mut tmp = 0u32;
+            VirtualProtect(a as _, len, old, &mut tmp);
+            FlushInstructionCache(GetCurrentProcess(), a as _, len);
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, len);
-        let mut tmp = 0u32;
-        VirtualProtect(a as _, len, old, &mut tmp);
-        FlushInstructionCache(GetCurrentProcess(), a as _, len);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (Code pages are RWX-able via mprotect on x86; no instruction cache
+        // to flush. The page is left writable: restoring its protection would
+        // race with other threads patching the same page.)
+        if crate::os::vm::protect(a, len, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC).is_err() {
+            return Err(format!("mprotect({a:#x}) failed"));
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), a as *mut u8, len) };
     }
     Ok(())
 }

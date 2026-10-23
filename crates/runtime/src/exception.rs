@@ -1,13 +1,17 @@
-//! Vectored exception handling: fatal faults in guest code or in our own image
-//! are reported with guest module offsets, registers and a frame-pointer
-//! backtrace, then the process terminates. Exceptions in other DLLs are left to
-//! their own SEH handlers.
+//! Vectored exception handling (Windows) / signal handler (Linux): fatal
+//! faults in guest code or in our own image are reported with guest module
+//! offsets, registers and a frame-pointer backtrace, then the process
+//! terminates. Exceptions in other DLLs are left to their own SEH handlers.
+//!
+//! `dispatch` is the one shared handler, called from both hosts (Windows:
+//! the vectored exception handler; Linux: the signal handler,
+//! `os::linux::signals`); each host builds the same `os::Exception`/
+//! `os::Context` from its exception record / signal context.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS};
-
-const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
 static HOST_IMAGE: OnceLock<(u64, u64)> = OnceLock::new();
 static IN_HANDLER: AtomicBool = AtomicBool::new(false);
@@ -16,18 +20,176 @@ static REPORTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 /// [start, end) of our own executable image.
 pub fn host_image() -> (u64, u64) {
-    *HOST_IMAGE.get_or_init(|| unsafe {
-        let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64;
-        let nt = base + *((base + 0x3C) as *const u32) as u64;
-        let size = *((nt + 0x50) as *const u32) as u64;
-        (base, base + size)
-    })
+    *HOST_IMAGE.get_or_init(|| unsafe { host_image_raw() })
+}
+#[cfg(windows)]
+unsafe fn host_image_raw() -> (u64, u64) {
+    let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64;
+    let nt = base + *((base + 0x3C) as *const u32) as u64;
+    let size = *((nt + 0x50) as *const u32) as u64;
+    (base, base + size)
+}
+/// Our own executable image on Linux, from the linker's section markers
+/// (`__executable_start` to `etext`), as a (base, end) range.
+#[cfg(target_os = "linux")]
+unsafe fn host_image_raw() -> (u64, u64) {
+    unsafe extern "C" {
+        static __executable_start: u8;
+        static etext: u8;
+    }
+    unsafe {
+        let lo = &__executable_start as *const u8 as u64;
+        let hi = &etext as *const u8 as u64;
+        (lo, hi.max(lo + 1))
+    }
 }
 
 pub fn install() {
     host_image();
-    let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
-    crate::info!("vectored exception handler installed: {:?}", h);
+    #[cfg(windows)]
+    {
+        let h = unsafe { AddVectoredExceptionHandler(1, Some(veh)) };
+        crate::info!("vectored exception handler installed: {:?}", h);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::os::linux::signals::install(dispatch);
+        crate::info!("exception handler installed (signals)");
+    }
+}
+
+/// [a, a+len) is committed and readable, taking no lock (the fatal report
+/// must not take runtime locks): the VirtualQuery on Windows, a pipe write
+/// on Linux.
+fn readable_range(a: u64, len: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            return false;
+        }
+        let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+        mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + len <= end
+    }
+    #[cfg(target_os = "linux")]
+    crate::os::vm::readable(a, len)
+}
+
+/// The host module (shared object) loaded at `addr`: its file name (without
+/// path) and image base, for the "elsewhere" fault notes. ("?", 0) when
+/// there is none.
+fn module_name(addr: u64) -> (String, u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+        let mut m = std::ptr::null_mut();
+        let mut name = String::from("?");
+        let mut base = 0u64;
+        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, addr as *const u16, &mut m) } != 0 {
+            let mut buf = [0u16; 260];
+            let n = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            name = String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string();
+            base = m as u64;
+        }
+        (name, base)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(addr as *const libc::c_void, &mut info) } != 0 && !info.dli_fname.is_null() {
+            let c = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+            let s = c.to_string_lossy().into_owned();
+            let name = s.rsplit('/').next().unwrap_or(&s).to_string();
+            (name, info.dli_fbase as u64)
+        } else {
+            (String::from("?"), 0)
+        }
+    }
+}
+
+/// Sets the protection of [a, a+n) to `prot` (0 = PROT_NONE/PAGE_NOACCESS,
+/// 1 = PROT_READ/PAGE_READONLY, 3 = PROT_READ|PROT_WRITE/PAGE_READWRITE,
+/// 7 = +PROT_EXEC/PAGE_EXECUTE_READWRITE), with the OS error when it fails.
+fn prot_set(a: u64, n: u64, prot: u32) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        let mut old = 0u32;
+        let p = match prot {
+            0 => windows_sys::Win32::System::Memory::PAGE_NOACCESS,
+            1 => windows_sys::Win32::System::Memory::PAGE_READONLY,
+            3 => windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            _ => windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+        };
+        unsafe {
+            if VirtualProtect(a as _, n as usize, p, &mut old) != 0 {
+                Ok(())
+            } else {
+                Err(windows_sys::Win32::Foundation::GetLastError())
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lp = crate::os::vm::host_prot(prot);
+        crate::os::vm::protect(a, n as usize, lp)
+    }
+}
+
+/// The same, but on Linux through `vm::protect_raw`: the fault handler must
+/// not take the shadow-map write lock (another thread may hold it changing a
+/// protection, and blocking the signal handler on it would deadlock); the
+/// shadow update there is a `try_write` that skips when the lock is busy.
+/// Windows has no such lock: plain VirtualProtect.
+fn prot_set_raw(a: u64, n: u64, prot: u32) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        prot_set(a, n, prot)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let lp = crate::os::vm::host_prot(prot);
+        crate::os::vm::protect_raw(a, n as usize, lp)
+    }
+}
+
+/// The page at `addr` is committed and mapped (the VirtualQuery
+/// "State == MEM_COMMIT" check the frame-pointer walks and the fatal report
+/// use, to stop at the first un-mapped word).
+fn page_committed(addr: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        (unsafe { VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) }) != 0 && mbi.State == MEM_COMMIT
+    }
+    #[cfg(target_os = "linux")]
+    crate::os::vm::query(addr).is_some()
+}
+
+/// Writes one code byte at `addr`, making the page writable for the write
+/// (the page is left writable: restoring its protection would race with other
+/// threads patching the same page) and flushing the instruction cache.
+unsafe fn patch_code(addr: u64, byte: u8) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _g = LOCK.lock();
+        let mut old = 0u32;
+        if unsafe { VirtualProtect(addr as *const _, 1, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            return;
+        }
+        unsafe { std::ptr::write_volatile(addr as *mut u8, byte) };
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), addr as *const _, 1) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (x86 has no separate instruction cache: a plain write is enough.)
+        let _ = prot_set_raw(addr, 1, 7);
+        unsafe { std::ptr::write_volatile(addr as *mut u8, byte) };
+    }
 }
 
 fn code_name(code: u32) -> &'static str {
@@ -139,15 +301,13 @@ pub fn arm_data_watch(start: u64, end: u64, prot: u32) {
     if lo >= hi || prot & 2 == 0 {
         return;
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let mut old = 0u32;
-    let ok = unsafe { VirtualProtect(lo as *const _, (hi - lo) as usize, PAGE_READONLY, &mut old) };
+    let ok = prot_set_raw(lo, hi - lo, 1).is_ok();
     crate::info!("data watch armed on {lo:#x}-{hi:#x} (ok {ok})");
 }
 
 /// A write fault on a watched page: logs it when it hits the watched range,
 /// makes the page writable and single-steps the instruction.
-unsafe fn handle_watch_fault(ctx: &mut CONTEXT, addr: u64) -> bool {
+unsafe fn handle_watch_fault(ctx: &mut crate::os::Context, addr: u64) -> bool {
     let Some((plo, phi)) = watch_pages() else { return false };
     if addr < plo || addr >= phi {
         return false;
@@ -188,16 +348,14 @@ unsafe fn handle_watch_fault(ctx: &mut CONTEXT, addr: u64) -> bool {
             ),
         );
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    let mut old = 0u32;
-    unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READWRITE, &mut old) };
+    let _ = prot_set_raw(page, WATCH_PAGE, 3);
     WATCH_STEP.with(|w| w.set((page, if hit { addr & !7 } else { 0 }, before)));
     ctx.EFlags |= 0x100;
     true
 }
 
 /// After a watched write's single step: logs the new bytes, protects again.
-unsafe fn finish_watch_step(ctx: &mut CONTEXT) -> bool {
+unsafe fn finish_watch_step(ctx: &mut crate::os::Context) -> bool {
     let (page, at, _before) = WATCH_STEP.with(|w| w.replace((0, 0, [0; 16])));
     if page == 0 {
         return false;
@@ -207,9 +365,7 @@ unsafe fn finish_watch_step(ctx: &mut CONTEXT) -> bool {
         unsafe { std::ptr::copy_nonoverlapping(at as *const u8, after.as_mut_ptr(), 16) };
         crate::log::write(crate::log::Level::Warn, format_args!("data watch: {at:#x} now {after:02x?}"));
     }
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
-    let mut old = 0u32;
-    unsafe { VirtualProtect(page as *const _, WATCH_PAGE as usize, PAGE_READONLY, &mut old) };
+    let _ = prot_set_raw(page, WATCH_PAGE, 1);
     ctx.EFlags &= !0x100;
     true
 }
@@ -225,6 +381,16 @@ static HW_WATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static HW_HITS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), u64>>> = parking_lot::Mutex::new(None);
 
 pub fn hw_watch(addr: u64, len: u64, write_only: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        // (The x86 debug registers are set on a thread via
+        // SetThreadContext; there is no host equivalent - one
+        // `crate::warn!` naming the feature, the "unavailable" error.)
+        crate::warn!("hardware data watchpoints (hwwatch) are unavailable on Linux");
+        return Err("hwwatch is unavailable on Linux".into());
+    }
+    #[cfg(windows)]
+    {
     let len_bits = match len {
         1 => 0u64,
         2 => 1,
@@ -243,9 +409,17 @@ pub fn hw_watch(addr: u64, len: u64, write_only: bool) -> Result<(), String> {
         crate::info!("hwwatch: {addr:#x}+{len} ({}) armed on {n} threads", if write_only { "writes" } else { "reads and writes" });
     });
     Ok(())
+    }
 }
 
 pub fn hw_watch_off() {
+    #[cfg(target_os = "linux")]
+    {
+        crate::warn!("hardware data watchpoints (hwwatch) are unavailable on Linux");
+        return;
+    }
+    #[cfg(windows)]
+    {
     let _ = std::thread::Builder::new().name("hwwatch".into()).spawn(|| {
         let n = set_debug_regs(0, 0);
         let addr = HW_WATCH.swap(0, Ordering::SeqCst);
@@ -257,10 +431,14 @@ pub fn hw_watch_off() {
         }
         crate::info!("{s}");
     });
+    }
 }
 
 /// Sets debug registers 0 and 7 (slot 0 bits only) of every guest thread,
-/// each suspended meanwhile; returns how many were set.
+/// each suspended meanwhile; returns how many were set. (Windows only: the
+/// x86 debug registers are set on a thread via SetThreadContext, which has no
+/// Linux equivalent; `hwwatch` is unavailable there.)
+#[cfg(windows)]
 fn set_debug_regs(dr0: u64, dr7: u64) -> usize {
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, SetThreadContext};
     use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME};
@@ -295,14 +473,27 @@ fn set_debug_regs(dr0: u64, dr7: u64) -> usize {
 }
 
 /// Counts (and the first times logs) a hardware watch hit.
-unsafe fn note_hw_watch(ctx: &CONTEXT) {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+unsafe fn note_hw_watch(ctx: &crate::os::Context) {
     let fp = ctx.Rbp;
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let ret = if fp >= 0x10000 && fp % 8 == 0 && unsafe { VirtualQuery((fp + 8) as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 && mbi.State == MEM_COMMIT {
-        unsafe { std::ptr::read_volatile((fp + 8) as *const u64) }
-    } else {
-        0
+    #[cfg(windows)]
+    let ret = {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if fp >= 0x10000 && fp % 8 == 0 && unsafe { VirtualQuery((fp + 8) as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 && mbi.State == MEM_COMMIT {
+            unsafe { std::ptr::read_volatile((fp + 8) as *const u64) }
+        } else {
+            0
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let ret = {
+        // (Unreachable on Linux: hardware watches are unavailable, so
+        // HW_WATCH never arms and this is never called. `vm::query` for form.)
+        if fp >= 0x10000 && fp % 8 == 0 && crate::os::vm::query(fp + 8).is_some() {
+            unsafe { std::ptr::read_volatile((fp + 8) as *const u64) }
+        } else {
+            0
+        }
     };
     let n = {
         let mut g = HW_HITS.lock();
@@ -320,21 +511,6 @@ unsafe fn note_hw_watch(ctx: &CONTEXT) {
     }
 }
 
-/// Writes one code byte. The page is left writable: restoring its protection
-/// would race with other threads patching the same page.
-unsafe fn patch_code_byte(addr: u64, byte: u8) {
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let _g = LOCK.lock();
-    unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(addr as *const _, 1, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return;
-        }
-        std::ptr::write_volatile(addr as *mut u8, byte);
-        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), addr as *const _, 1);
-    }
-}
 /// Remaining breakpoint hits to log unconditionally (control `breaklog N`).
 pub static BREAK_VERBOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Expressions logged with each breakpoint hit (control `breakpeek`;
@@ -355,7 +531,7 @@ pub fn install_breakpoint(addr: u64, module_base: u64) -> Result<(), String> {
         return Err(format!("{addr:#x} is not the start of an instruction (an int3 there would change the instruction instead of trapping)"));
     }
     BREAKPOINTS.lock().push((addr, 0, orig));
-    unsafe { patch_code_byte(addr, 0xCC) };
+    unsafe { patch_code(addr, 0xCC) };
     if unsafe { *(addr as *const u8) } != 0xCC {
         return Err("could not patch code".into());
     }
@@ -389,12 +565,17 @@ pub fn instruction_start(code: &[u8], base: u64, addr: u64) -> bool {
 /// `*` loads a qword (when readable).
 unsafe fn eval_peek(expr: &str, regs: &[(&str, u64)]) -> Option<u64> {
     let readable = |a: u64| -> bool {
-        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            return false;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                return false;
+            }
+            mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 8 <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
         }
-        mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 8 <= mbi.BaseAddress as u64 + mbi.RegionSize as u64
+        #[cfg(target_os = "linux")]
+        crate::os::vm::query(a & !7).map(|(_, e, p)| p != 0 && a + 8 <= e).unwrap_or(false)
     };
     let base_end = expr.find(['+', '-', '*']).unwrap_or(expr.len());
     let base = &expr[..base_end];
@@ -422,7 +603,7 @@ unsafe fn eval_peek(expr: &str, regs: &[(&str, u64)]) -> Option<u64> {
     Some(v)
 }
 
-unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
+unsafe fn handle_breakpoint(ctx: &mut crate::os::Context) -> bool {
     unsafe {
         let rip = ctx.Rip;
         let hit = {
@@ -444,9 +625,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
             let depth: usize = std::env::var("TLG_BREAK_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(3);
             let mut fp = ctx.Rbp;
             for slot in key.iter_mut().skip(1).take(depth) {
-                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if fp < 0x1000 || fp & 7 != 0 || VirtualQuery(fp as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 || mbi.State != MEM_COMMIT {
+                if fp < 0x1000 || fp & 7 != 0 || !page_committed(fp) {
                     break;
                 }
                 *slot = *((fp + 8) as *const u64);
@@ -465,12 +644,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
                 let mut bp_ = ctx.Rbp;
                 extra.push_str(" chain");
                 for _ in 0..depth {
-                    if bp_ < 0x1000 || bp_ & 7 != 0 {
-                        break;
-                    }
-                    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
-                    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                    if VirtualQuery(bp_ as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 || mbi.State != MEM_COMMIT {
+                    if bp_ < 0x1000 || bp_ & 7 != 0 || !page_committed(bp_) {
                         break;
                     }
                     let r = *((bp_ + 8) as *const u64);
@@ -526,7 +700,7 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
         } else {
             // Execute the original instruction with the trap flag set; the
             // single-step exception re-arms the breakpoint.
-            patch_code_byte(bp, orig);
+            patch_code(bp, orig);
             ctx.Rip = bp;
             ctx.EFlags |= 0x100;
             REARM.with(|r| r.set(bp));
@@ -536,282 +710,329 @@ unsafe fn handle_breakpoint(ctx: &mut CONTEXT) -> bool {
 }
 
 /// Single-step after a non-`push rbp` breakpoint: re-arms it.
-unsafe fn handle_single_step(ctx: &mut CONTEXT) -> bool {
+unsafe fn handle_single_step(ctx: &mut crate::os::Context) -> bool {
     let bp = REARM.with(|r| r.replace(0));
     if bp == 0 {
         return false;
     }
-    unsafe { patch_code_byte(bp, 0xCC) };
+    unsafe { patch_code(bp, 0xCC) };
     ctx.EFlags &= !0x100;
     true
 }
 
+/// The calling host thread id (the `me` used to detect a fault inside a report
+/// that is already being produced on this thread).
+fn thread_id() -> u64 {
+    #[cfg(windows)]
+    {
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() as u64 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::os::current_tid()
+    }
+}
+
+/// Stop the process immediately (a fault inside the fatal report itself).
+/// Windows: TerminateProcess; Linux: _exit (no unwinding, no re-entrancy).
+fn fatal_stop() {
+    #[cfg(windows)]
+    {
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0xBB0F) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::_exit(0xBB0F) };
+    }
+}
+
+/// The calling thread's stack limits, to bound the fatal report's frame-pointer
+/// and stack scans (Windows: GetCurrentThreadStackLimits; Linux: no cheap
+/// equivalent - the walks are bounded by `vm::readable`/`vm::query` checks).
+fn stack_bounds() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi) };
+        (lo as u64, hi as u64)
+    }
+    #[cfg(target_os = "linux")]
+    (0, u64::MAX)
+}
+
+/// The one shared exception handler, called from both hosts (Windows: the
+/// vectored handler `veh`; Linux: the signal handler, `os::linux::signals`).
+/// `exc` is the exception record essentials (code + first two
+/// ExceptionInformation words + parameter count), `ctx` the interrupted
+/// context (edited in place and written back by the caller). Returns true =
+/// continue execution (Windows EXCEPTION_CONTINUE_EXECUTION); false = continue
+/// the search (EXCEPTION_CONTINUE_SEARCH / re-raise).
+unsafe fn dispatch(exc: &crate::os::Exception, ctx: &mut crate::os::Context) -> bool {
+    let code = exc.code;
+    if code == 0x80000003 && handle_breakpoint(ctx) {
+        return true;
+    }
+    if code == 0x80000004 {
+        // Hardware watch: Dr6.B0, or (should the context lack the debug
+        // registers) any single step no other mechanism claims.
+        let armed = HW_WATCH.load(Ordering::Relaxed) != 0;
+        let hw = armed && ctx.Dr6 & 1 != 0;
+        if hw {
+            note_hw_watch(ctx);
+            ctx.Dr6 = 0;
+        }
+        if finish_watch_step(ctx) || handle_single_step(ctx) {
+            return true;
+        }
+        if armed {
+            if !hw {
+                note_hw_watch(ctx);
+            }
+            return true;
+        }
+    }
+    if code == 0xC000001D && crate::sse4a::handle_trap(ctx) {
+        return true;
+    }
+    if code == 0xC0000005 && exc.params >= 2 && exc.info[0] == 1 && handle_watch_fault(ctx, exc.info[1]) {
+        return true;
+    }
+    if code == 0xC0000005 && exc.params >= 2 {
+        let rip = ctx.Rip;
+        // (Armed cold blocks first: no system call. Lazy write-back
+        // ranges are never armed - cpuwatch.rs, `lazywb::after_write`.)
+        if exc.info[0] == 1 && crate::gpu::cpuwatch::fault_armed(exc.info[1]) {
+            return true;
+        }
+        if crate::gpu::lazywb::fault(exc.info[1], exc.info[0] == 8) {
+            return true;
+        }
+        if exc.info[0] == 1 && crate::gpu::cpuwatch::fault(exc.info[1]) {
+            return true;
+        }
+        if crate::gpu::wbprobe::fault(exc.info[1], exc.info[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
+            return true;
+        }
+    }
+    let interesting = matches!(
+        code,
+        0xC0000005
+            | 0xC000001D
+            | 0xC0000096
+            | 0xC0000094
+            | 0xC0000095
+            | 0x80000003
+            | 0xC00000FD
+            | 0xC000008C
+            | 0xC000008E
+            | 0xC0000090
+            | 0xC0000409
+    );
+    if !interesting {
+        return false;
+    }
+    let rip = ctx.Rip;
+    let host = host_image();
+    let in_host = rip >= host.0 && rip < host.1;
+    let stub = crate::loader::STUBS.try_lock().and_then(|s| s.describe(rip)).is_some();
+    if !in_guest(rip) && !in_host && !stub {
+        // Elsewhere (system or driver DLLs / shared objects): passed on, but
+        // noted (a few times) so a process that then dies leaves a trace.
+        static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
+            let (name, base) = module_name(rip);
+            let what = if code == 0xC0000005 && exc.params >= 2 {
+                format!(" ({} of {:#x})", if exc.info[0] == 1 { "write" } else { "read" }, exc.info[1])
+            } else {
+                String::new()
+            };
+            crate::log::write(
+                crate::log::Level::Warn,
+                format_args!("first-chance exception {:#010x} at {name}+{:#x}{what} [{}] (passed on)", code, rip.wrapping_sub(base), crate::log::thread_name()),
+            );
+        }
+        return false;
+    }
+    let me = thread_id();
+    if IN_HANDLER.swap(true, Ordering::SeqCst) {
+        if REPORTER.load(Ordering::SeqCst) as u64 == me {
+            // A fault inside the report itself: stop immediately.
+            fatal_stop();
+        }
+        // Another thread is already reporting a fatal fault: note this one
+        // and park until that report terminates the process.
+        crate::log::write(
+            crate::log::Level::Error,
+            format_args!("concurrent fatal fault {:#010x} at {} [{}]", code, describe(rip), crate::log::thread_name()),
+        );
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    REPORTER.store(me as u32, Ordering::SeqCst);
+    if break_stats_enabled() {
+        dump_break_stats();
+    }
+    let mut r = String::new();
+    use std::fmt::Write;
+    let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, describe(rip), crate::log::thread_name());
+    if code == 0xC0000005 && exc.params >= 2 {
+        let kind = match exc.info[0] {
+            0 => "read",
+            1 => "write",
+            8 => "execute",
+            _ => "?",
+        };
+        let addr = exc.info[1];
+        let _ = writeln!(r, "  {kind} of {:#x} ({})", addr, describe(addr));
+    }
+    let _ = writeln!(
+        r,
+        "  rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}\n  rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}\n  r8 ={:#018x} r9 ={:#018x} r10={:#018x} r11={:#018x}\n  r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x} efl={:#x}",
+        ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.Rsp, ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12,
+        ctx.R13, ctx.R14, ctx.R15, ctx.EFlags
+    );
+    // Memory at registers that point to readable memory (checked without
+    // taking runtime locks: VirtualQuery on Windows, a pipe write on Linux).
+    {
+        let regs = [
+            ("rax", ctx.Rax),
+            ("rbx", ctx.Rbx),
+            ("rcx", ctx.Rcx),
+            ("rdx", ctx.Rdx),
+            ("rsi", ctx.Rsi),
+            ("rdi", ctx.Rdi),
+            ("r8", ctx.R8),
+            ("r9", ctx.R9),
+            ("r10", ctx.R10),
+            ("r11", ctx.R11),
+            ("r12", ctx.R12),
+            ("r13", ctx.R13),
+            ("r14", ctx.R14),
+            ("r15", ctx.R15),
+        ];
+        for (name, v) in regs {
+            let a = v & !7;
+            if crate::mem::is_guest(a, 64) && readable_range(a, 64) {
+                let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
+                let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
+            }
+        }
+        // TLG_CRASH_PEEK: comma-separated `base(+hex|*)*[:count]` expressions,
+        // e.g. `rbx+b4c8*:8` (load the pointer at rbx+0xb4c8, dump 8 qwords).
+        if let Ok(spec) = std::env::var("TLG_CRASH_PEEK") {
+            for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (expr, count) = match item.split_once(':') {
+                    Some((e, c)) => (e, u64::from_str_radix(c, 16).unwrap_or(8).min(64)),
+                    None => (item, 8),
+                };
+                let mut chars = expr;
+                let base_end = chars.find(['+', '*']).unwrap_or(chars.len());
+                let base = &chars[..base_end];
+                let mut v = regs.iter().find(|(n, _)| *n == base).map(|(_, v)| *v).or_else(|| u64::from_str_radix(base.trim_start_matches("0x"), 16).ok());
+                chars = &chars[base_end..];
+                while let (Some(cur), false) = (v, chars.is_empty()) {
+                    if let Some(rest) = chars.strip_prefix('*') {
+                        v = if readable_range(cur & !7, 64) { Some(*((cur & !7) as *const u64)) } else { None };
+                        chars = rest;
+                    } else if let Some(rest) = chars.strip_prefix('+') {
+                        let end = rest.find(['+', '*']).unwrap_or(rest.len());
+                        v = u64::from_str_radix(&rest[..end], 16).ok().map(|o| cur.wrapping_add(o));
+                        chars = &rest[end..];
+                    } else {
+                        v = None;
+                    }
+                }
+                match v {
+                    Some(a) if readable_range(a & !7, 64) => {
+                        let a = a & !7;
+                        let q: Vec<String> = (0..count).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
+                        let _ = writeln!(r, "  peek {item} = {a:#x}: {}", q.join(" "));
+                    }
+                    _ => {
+                        let _ = writeln!(r, "  peek {item}: unreadable");
+                    }
+                }
+            }
+        }
+    }
+    if code != 0xC00000FD {
+        let (lo, hi) = stack_bounds();
+        // Frame-pointer chain. With the usual prologue (push rbp; mov
+        // rbp, rsp; push r15 .. rbx) the five qwords below a frame's rbp
+        // are the register values of the function it returns into
+        // (r15, r14, r13, r12, rbx): the objects the callers worked on,
+        // dumped for the first frames.
+        let _ = writeln!(r, "  backtrace (rbp chain; 'saved': the 5 qwords below each rbp):");
+        let mut bp = ctx.Rbp;
+        for i in 0..64 {
+            if bp < lo || bp + 16 > hi || bp & 7 != 0 {
+                break;
+            }
+            // (Linux has no stack limits to bound the walk: each frame must
+            // be a committed, readable page before it is followed.)
+            #[cfg(target_os = "linux")]
+            if !readable_range(bp, 16) {
+                break;
+            }
+            let ret = *((bp + 8) as *const u64);
+            let _ = writeln!(r, "    #{i:<2} {}", describe(ret));
+            if i < 6 && bp >= lo + 0x28 {
+                let saved: Vec<u64> = (1..=5).map(|k| *((bp - 8 * k) as *const u64)).collect();
+                let s: Vec<String> = saved.iter().map(|v| format!("{v:#x}")).collect();
+                let _ = writeln!(r, "        saved {}", s.join(" "));
+                for v in saved {
+                    let a = v & !7;
+                    if i < 4 && crate::mem::is_guest(a, 128) && readable_range(a, 128) {
+                        let q: Vec<String> = (0..16).map(|k| format!("{:016x}", *((a + k * 8) as *const u64))).collect();
+                        let _ = writeln!(r, "        [{a:#x}] {}", q.join(" "));
+                    }
+                }
+            }
+            bp = *(bp as *const u64);
+        }
+        // Stack words that point into guest code.
+        let _ = writeln!(r, "  stack scan (guest return candidates):");
+        let mut sp = ctx.Rsp & !7;
+        let mut n = 0;
+        while sp + 8 <= hi && n < 24 && sp < ctx.Rsp + 0x2000 {
+            #[cfg(target_os = "linux")]
+            if !readable_range(sp, 8) {
+                break;
+            }
+            let v = *(sp as *const u64);
+            if in_guest(v) {
+                let _ = writeln!(r, "    [rsp+{:#06x}] {}", sp - ctx.Rsp, describe(v));
+                n += 1;
+            }
+            sp += 8;
+        }
+    }
+    crate::fatal_report(&r);
+    crate::fatal_exit(0xBB01, "fatal exception");
+}
+
+/// Windows vectored exception handler: builds the shared `os::Exception`/
+/// `os::Context` from the record and calls `dispatch` (the behaviour is
+/// identical to the pre-port `veh`).
+#[cfg(windows)]
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     unsafe {
         let rec = &*(*info).ExceptionRecord;
-        let code = rec.ExceptionCode as u32;
-        if code == 0x80000003 && handle_breakpoint(&mut *(*info).ContextRecord) {
-            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        let mut e = crate::os::Exception { code: rec.ExceptionCode as u32, info: [0, 0], params: rec.NumberParameters };
+        if rec.NumberParameters >= 1 {
+            e.info[0] = rec.ExceptionInformation[0] as u64;
         }
-        if code == 0x80000004 {
-            let ctx = &mut *(*info).ContextRecord;
-            // Hardware watch: Dr6.B0, or (should the context lack the debug
-            // registers) any single step no other mechanism claims.
-            let armed = HW_WATCH.load(Ordering::Relaxed) != 0;
-            let hw = armed && ctx.Dr6 & 1 != 0;
-            if hw {
-                note_hw_watch(ctx);
-                ctx.Dr6 = 0;
-            }
-            if finish_watch_step(ctx) || handle_single_step(ctx) {
-                return -1;
-            }
-            if armed {
-                if !hw {
-                    note_hw_watch(ctx);
-                }
-                return -1;
-            }
+        if rec.NumberParameters >= 2 {
+            e.info[1] = rec.ExceptionInformation[1] as u64;
         }
-        if code == 0xC000001D && crate::sse4a::handle_trap(&mut *(*info).ContextRecord) {
-            return -1;
+        let ctx = &mut *(*info).ContextRecord;
+        if dispatch(&e, ctx) {
+            -1 // EXCEPTION_CONTINUE_EXECUTION
+        } else {
+            0 // EXCEPTION_CONTINUE_SEARCH
         }
-        if code == 0xC0000005 && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1 && handle_watch_fault(&mut *(*info).ContextRecord, rec.ExceptionInformation[1] as u64) {
-            return -1;
-        }
-        if code == 0xC0000005 && rec.NumberParameters >= 2 {
-            let rip = (*(*info).ContextRecord).Rip;
-            // (Armed cold blocks first: no system call. Lazy write-back
-            // ranges are never armed - cpuwatch.rs, `lazywb::after_write`.)
-            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault_armed(rec.ExceptionInformation[1] as u64) {
-                return -1;
-            }
-            if crate::gpu::lazywb::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 8) {
-                return -1;
-            }
-            if rec.ExceptionInformation[0] == 1 && crate::gpu::cpuwatch::fault(rec.ExceptionInformation[1] as u64) {
-                return -1;
-            }
-            if crate::gpu::wbprobe::fault(rec.ExceptionInformation[1] as u64, rec.ExceptionInformation[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
-                return -1;
-            }
-        }
-        let ctx = &*(*info).ContextRecord;
-        let interesting = matches!(
-            code,
-            0xC0000005
-                | 0xC000001D
-                | 0xC0000096
-                | 0xC0000094
-                | 0xC0000095
-                | 0x80000003
-                | 0xC00000FD
-                | 0xC000008C
-                | 0xC000008E
-                | 0xC0000090
-                | 0xC0000409
-        );
-        if !interesting {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let rip = ctx.Rip;
-        let host = host_image();
-        let in_host = rip >= host.0 && rip < host.1;
-        let stub = crate::loader::STUBS.try_lock().and_then(|s| s.describe(rip)).is_some();
-        if !in_guest(rip) && !in_host && !stub {
-            // Elsewhere (system or driver DLLs): passed on, but noted (a few
-            // times) so a process that then dies leaves a trace.
-            static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if NOTED.fetch_add(1, Ordering::Relaxed) < 16 {
-                use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
-                let mut m = std::ptr::null_mut();
-                let mut name = String::from("?");
-                let mut base = 0u64;
-                if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut m) != 0 {
-                    let mut buf = [0u16; 260];
-                    let n = GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) as usize;
-                    name = String::from_utf16_lossy(&buf[..n]).rsplit('\\').next().unwrap_or("?").to_string();
-                    base = m as u64;
-                }
-                let what = if code == 0xC0000005 && rec.NumberParameters >= 2 { format!(" ({} of {:#x})", if rec.ExceptionInformation[0] == 1 { "write" } else { "read" }, rec.ExceptionInformation[1]) } else { String::new() };
-                crate::log::write(
-                    crate::log::Level::Warn,
-                    format_args!("first-chance exception {:#010x} at {name}+{:#x}{what} [{}] (passed on)", code, rip.wrapping_sub(base), crate::log::thread_name()),
-                );
-            }
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-        let me = windows_sys::Win32::System::Threading::GetCurrentThreadId();
-        if IN_HANDLER.swap(true, Ordering::SeqCst) {
-            if REPORTER.load(Ordering::SeqCst) == me {
-                // A fault inside the report itself: stop immediately.
-                windows_sys::Win32::System::Threading::TerminateProcess(
-                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
-                    0xBB0F,
-                );
-            }
-            // Another thread is already reporting a fatal fault: note this one
-            // and park until that report terminates the process.
-            crate::log::write(
-                crate::log::Level::Error,
-                format_args!("concurrent fatal fault {:#010x} at {} [{}]", code, describe(rip), crate::log::thread_name()),
-            );
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-        }
-        REPORTER.store(me, Ordering::SeqCst);
-        if break_stats_enabled() {
-            dump_break_stats();
-        }
-        let mut r = String::new();
-        use std::fmt::Write;
-        let _ = writeln!(r, "FATAL {} ({:#010x}) at {} [{}]", code_name(code), code, describe(rip), crate::log::thread_name());
-        if code == 0xC0000005 && rec.NumberParameters >= 2 {
-            let kind = match rec.ExceptionInformation[0] {
-                0 => "read",
-                1 => "write",
-                8 => "execute",
-                _ => "?",
-            };
-            let addr = rec.ExceptionInformation[1] as u64;
-            let _ = writeln!(r, "  {kind} of {:#x} ({})", addr, describe(addr));
-        }
-        let _ = writeln!(
-            r,
-            "  rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}\n  rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}\n  r8 ={:#018x} r9 ={:#018x} r10={:#018x} r11={:#018x}\n  r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x} efl={:#x}",
-            ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx, ctx.Rsi, ctx.Rdi, ctx.Rbp, ctx.Rsp, ctx.R8, ctx.R9, ctx.R10, ctx.R11, ctx.R12,
-            ctx.R13, ctx.R14, ctx.R15, ctx.EFlags
-        );
-        // Memory at registers that point to readable memory (checked with
-        // VirtualQuery: the handler must not take runtime locks).
-        {
-            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS, PAGE_GUARD, VirtualQuery};
-            let readable = |a: u64| -> bool {
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
-                    return false;
-                }
-                let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
-                mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 64 <= end
-            };
-            let regs = [
-                ("rax", ctx.Rax),
-                ("rbx", ctx.Rbx),
-                ("rcx", ctx.Rcx),
-                ("rdx", ctx.Rdx),
-                ("rsi", ctx.Rsi),
-                ("rdi", ctx.Rdi),
-                ("r8", ctx.R8),
-                ("r9", ctx.R9),
-                ("r10", ctx.R10),
-                ("r11", ctx.R11),
-                ("r12", ctx.R12),
-                ("r13", ctx.R13),
-                ("r14", ctx.R14),
-                ("r15", ctx.R15),
-            ];
-            for (name, v) in regs {
-                let a = v & !7;
-                if crate::mem::is_guest(a, 64) && readable(a) {
-                    let q: Vec<String> = (0..8).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
-                    let _ = writeln!(r, "  [{name}] {a:#x}: {}", q.join(" "));
-                }
-            }
-            // TLG_CRASH_PEEK: comma-separated `base(+hex|*)*[:count]` expressions,
-            // e.g. `rbx+b4c8*:8` (load the pointer at rbx+0xb4c8, dump 8 qwords).
-            if let Ok(spec) = std::env::var("TLG_CRASH_PEEK") {
-                for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let (expr, count) = match item.split_once(':') {
-                        Some((e, c)) => (e, u64::from_str_radix(c, 16).unwrap_or(8).min(64)),
-                        None => (item, 8),
-                    };
-                    let mut chars = expr;
-                    let base_end = chars.find(['+', '*']).unwrap_or(chars.len());
-                    let base = &chars[..base_end];
-                    let mut v = regs.iter().find(|(n, _)| *n == base).map(|(_, v)| *v).or_else(|| u64::from_str_radix(base.trim_start_matches("0x"), 16).ok());
-                    chars = &chars[base_end..];
-                    while let (Some(cur), false) = (v, chars.is_empty()) {
-                        if let Some(rest) = chars.strip_prefix('*') {
-                            v = if readable(cur & !7) { Some(*((cur & !7) as *const u64)) } else { None };
-                            chars = rest;
-                        } else if let Some(rest) = chars.strip_prefix('+') {
-                            let end = rest.find(['+', '*']).unwrap_or(rest.len());
-                            v = u64::from_str_radix(&rest[..end], 16).ok().map(|o| cur.wrapping_add(o));
-                            chars = &rest[end..];
-                        } else {
-                            v = None;
-                        }
-                    }
-                    match v {
-                        Some(a) if readable(a & !7) => {
-                            let a = a & !7;
-                            let q: Vec<String> = (0..count).map(|i| format!("{:016x}", *((a + i * 8) as *const u64))).collect();
-                            let _ = writeln!(r, "  peek {item} = {a:#x}: {}", q.join(" "));
-                        }
-                        _ => {
-                            let _ = writeln!(r, "  peek {item}: unreadable");
-                        }
-                    }
-                }
-            }
-        }
-        if code != 0xC00000FD {
-            let mut lo = 0usize;
-            let mut hi = 0usize;
-            windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi);
-            let (lo, hi) = (lo as u64, hi as u64);
-            // Frame-pointer chain. With the usual prologue (push rbp; mov
-            // rbp, rsp; push r15 .. rbx) the five qwords below a frame's rbp
-            // are the register values of the function it returns into
-            // (r15, r14, r13, r12, rbx): the objects the callers worked on,
-            // dumped for the first frames.
-            let _ = writeln!(r, "  backtrace (rbp chain; 'saved': the 5 qwords below each rbp):");
-            let readable = |a: u64| -> bool {
-                use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
-                    return false;
-                }
-                let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
-                mbi.State == MEM_COMMIT && mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && mbi.Protect != 0 && a + 128 <= end
-            };
-            let mut bp = ctx.Rbp;
-            for i in 0..32 {
-                if bp < lo || bp + 16 > hi || bp & 7 != 0 {
-                    break;
-                }
-                let ret = *((bp + 8) as *const u64);
-                let _ = writeln!(r, "    #{i:<2} {}", describe(ret));
-                if i < 6 && bp >= lo + 0x28 {
-                    let saved: Vec<u64> = (1..=5).map(|k| *((bp - 8 * k) as *const u64)).collect();
-                    let s: Vec<String> = saved.iter().map(|v| format!("{v:#x}")).collect();
-                    let _ = writeln!(r, "        saved {}", s.join(" "));
-                    for v in saved {
-                        let a = v & !7;
-                        if i < 4 && crate::mem::is_guest(a, 128) && readable(a) {
-                            let q: Vec<String> = (0..16).map(|k| format!("{:016x}", *((a + k * 8) as *const u64))).collect();
-                            let _ = writeln!(r, "        [{a:#x}] {}", q.join(" "));
-                        }
-                    }
-                }
-                bp = *(bp as *const u64);
-            }
-            // Stack words that point into guest code.
-            let _ = writeln!(r, "  stack scan (guest return candidates):");
-            let mut sp = ctx.Rsp & !7;
-            let mut n = 0;
-            while sp + 8 <= hi && n < 24 && sp < ctx.Rsp + 0x2000 {
-                let v = *(sp as *const u64);
-                if in_guest(v) {
-                    let _ = writeln!(r, "    [rsp+{:#06x}] {}", sp - ctx.Rsp, describe(v));
-                    n += 1;
-                }
-                sp += 8;
-            }
-        }
-        crate::fatal_report(&r);
-        crate::fatal_exit(0xBB01, "fatal exception");
     }
 }
 

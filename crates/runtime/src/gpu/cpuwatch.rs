@@ -24,7 +24,8 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualProtect, VirtualQuery};
 
 /// Block size (as the write tracker's query blocks).
 pub const BLOCK_SHIFT: u32 = 16;
@@ -45,13 +46,37 @@ static STATE: parking_lot::Mutex<State> = parking_lot::Mutex::new(State { armed:
 /// Some block is armed.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// On Linux the "PAGE_*" protections below are passed to `vm::host_prot` as
+/// its guest PROT_* bits (0 = PROT_NONE, 1 = PROT_READ, 3 = R|W, 7 = R|W|X);
+/// on Windows they are the Win32 constants used with VirtualProtect.
+#[cfg(windows)]
+const PAGE_READONLY: u32 = windows_sys::Win32::System::Memory::PAGE_READONLY;
+#[cfg(windows)]
+const PAGE_READWRITE: u32 = windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(target_os = "linux")]
+const PAGE_READONLY: u32 = 1;
+#[cfg(target_os = "linux")]
+const PAGE_READWRITE: u32 = 3;
+
 pub fn enabled() -> bool {
     crate::tune::get(crate::tune::CPU_WATCH) != 0 && crate::mem::WRITE_WATCH.load(Ordering::Relaxed) && super::vk::ctx().ext_host.is_none() && !super::wbprobe::enabled()
 }
 
 fn protect(lo: u64, hi: u64, prot: u32) -> bool {
-    let mut old = 0u32;
-    unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) != 0 }
+    #[cfg(windows)]
+    {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) != 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (prot is the guest-style PROT: 1 = read, 3 = read-write, 7 = +exec;
+        // the same tokens cpuwatch arms/restores. protect_raw: the restore
+        // runs in the fault path (fault_armed -> restore), so it must not
+        // block on the shadow write lock; a free lock updates the map, a busy
+        // one skips the update (a concurrent protection change refreshes it).)
+        crate::os::vm::protect_raw(lo, (hi - lo) as usize, crate::os::vm::host_prot(prot)).is_ok()
+    }
 }
 
 /// TLG_PERF: arming refusals by reason - lazy write-back ranges overlap, a
@@ -62,21 +87,49 @@ pub static REFUSALS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::ato
 
 /// Whether every page of [lo, hi) is committed and exactly read-write.
 fn all_read_write(lo: u64, hi: u64) -> bool {
-    let mut a = lo;
-    while a < hi {
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { VirtualQuery(a as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
-            if mbi.State != MEM_COMMIT {
-                REFUSALS[1].fetch_add(1, Ordering::Relaxed);
-            } else {
-                REFUSALS[2].fetch_add(1, Ordering::Relaxed);
-                REFUSALS[4].store(mbi.Protect as u64, Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        let mut a = lo;
+        while a < hi {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { VirtualQuery(a as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || mbi.State != MEM_COMMIT || mbi.Protect != PAGE_READWRITE {
+                if mbi.State != MEM_COMMIT {
+                    REFUSALS[1].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    REFUSALS[2].fetch_add(1, Ordering::Relaxed);
+                    REFUSALS[4].store(mbi.Protect as u64, Ordering::Relaxed);
+                }
+                return false;
             }
-            return false;
+            a = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
         }
-        a = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+        true
     }
-    true
+    #[cfg(target_os = "linux")]
+    {
+        // (Page by page against the shadow map: a page is "exactly
+        // read-write" when it is committed (in the map) with PROT_READ |
+        // PROT_WRITE, no PROT_NONE / read-only / +exec.)
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let mut a = lo;
+        while a < hi {
+            match crate::os::vm::query(a) {
+                None => {
+                    REFUSALS[1].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                Some((_, _, p)) if p != rw => {
+                    REFUSALS[2].fetch_add(1, Ordering::Relaxed);
+                    REFUSALS[4].store(p as u64, Ordering::Relaxed);
+                    return false;
+                }
+                Some((_, e, _)) => {
+                    a = e.max(a + 0x1000);
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Arms the blocks [lo, hi) (block-aligned); false when they cannot be (not
@@ -150,9 +203,18 @@ pub fn fault(addr: u64) -> bool {
         return true;
     }
     // (Raced with another thread restoring the block.)
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    n != 0 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE
+    #[cfg(windows)]
+    {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        n != 0 && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (vm::query is a non-blocking try_read of the shadow map: the page is
+        // "restored" when it is committed and read-write again.)
+        crate::os::vm::query(addr).map(|(_, _, p)| p == (libc::PROT_READ | libc::PROT_WRITE)).unwrap_or(false)
+    }
 }
 
 /// Exception handler, first for write faults: true when `addr` is in an armed

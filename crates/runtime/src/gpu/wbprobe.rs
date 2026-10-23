@@ -9,7 +9,19 @@
 //! write-backs on demand instead of after every batch.
 
 use std::collections::BTreeMap;
-use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::VirtualProtect;
+
+/// "PAGE_*" tokens: Windows Win32 protections; Linux guest PROT bits passed
+/// to `vm::host_prot` (0 = PROT_NONE, 3 = PROT_READ | PROT_WRITE).
+#[cfg(windows)]
+const PAGE_NOACCESS: u32 = windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+#[cfg(windows)]
+const PAGE_READWRITE: u32 = windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(target_os = "linux")]
+const PAGE_NOACCESS: u32 = 0;
+#[cfg(target_os = "linux")]
+const PAGE_READWRITE: u32 = 3;
 
 struct Range {
     end: u64,
@@ -39,8 +51,18 @@ fn inner_pages(addr: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 fn protect(lo: u64, hi: u64, prot: u32) {
-    let mut old = 0u32;
-    unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) };
+    #[cfg(windows)]
+    {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (protect_raw: `fault` runs in the exception handler, so the mprotect
+        // must not block on the shadow write lock; a free lock updates the map,
+        // a busy one skips the update.)
+        let _ = crate::os::vm::protect_raw(lo, (hi - lo) as usize, crate::os::vm::host_prot(prot));
+    }
 }
 
 /// Before the write-back copy into [addr, addr+size): probed ranges there

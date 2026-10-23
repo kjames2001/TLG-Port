@@ -195,7 +195,7 @@ pub fn register_trap(addr: u64, len: u8, op: Op) {
 }
 
 /// Emulates a registered site that raised #UD; returns false if `ctx.Rip` is not one.
-pub unsafe fn handle_trap(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
+pub unsafe fn handle_trap(ctx: &mut crate::os::Context) -> bool {
     let Some(g) = TRAP_SITES.try_read() else { return false };
     let Some(&(len, op)) = g.as_ref().and_then(|m| m.get(&ctx.Rip)) else { return false };
     drop(g);
@@ -235,6 +235,7 @@ mod tests {
             a.movdqu(ptr(rdi + (i * 16) as i32), XMM[i]).unwrap();
         }
         a.ret().unwrap();
+        #[cfg(windows)]
         let mem = unsafe {
             windows_sys::Win32::System::Memory::VirtualAlloc(
                 std::ptr::null(),
@@ -243,13 +244,18 @@ mod tests {
                 windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
             )
         } as u64;
+        #[cfg(target_os = "linux")]
+        let mem = crate::os::vm::alloc(0x1000, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
         let code = a.assemble(mem).unwrap();
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), mem as *mut u8, code.len()) };
         let f: extern "sysv64" fn(*mut [[u64; 2]; 16]) = unsafe { std::mem::transmute(mem as usize) };
         // xmm6..15 are callee-saved on Windows; the test function is called with the
         // sysv64 ABI, where all XMM registers are caller-saved.
         f(regs);
+        #[cfg(windows)]
         unsafe { windows_sys::Win32::System::Memory::VirtualFree(mem as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        #[cfg(target_os = "linux")]
+        crate::os::vm::free(mem, 0x1000);
     }
 
     #[test]

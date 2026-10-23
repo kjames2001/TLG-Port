@@ -34,7 +34,21 @@
 use ash::vk;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualProtect, VirtualQuery};
+#[cfg(windows)]
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_GUARD, VirtualProtect, VirtualQuery};
+
+/// "PAGE_*" tokens: on Windows the Win32 protections for VirtualProtect; on
+/// Linux guest-style PROT bits (0 = PROT_NONE, 1 = R, 3 = R|W, 7 = R|W|X)
+/// passed to `vm::host_prot` (its cpu/exec rule drops +exec for data ranges,
+/// which is correct for these guest data ranges).
+#[cfg(windows)]
+const PAGE_NOACCESS: u32 = windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+#[cfg(windows)]
+const PAGE_READWRITE: u32 = windows_sys::Win32::System::Memory::PAGE_READWRITE;
+#[cfg(target_os = "linux")]
+const PAGE_NOACCESS: u32 = 0;
+#[cfg(target_os = "linux")]
+const PAGE_READWRITE: u32 = 3;
 
 /// Untouched write-backs after which a range goes lazy.
 const LAZY_AFTER: u32 = 4;
@@ -145,9 +159,19 @@ pub fn inner_pages(addr: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 fn protect(st: &mut Stats, lo: u64, hi: u64, prot: u32) -> bool {
-    let mut old = 0u32;
     st.protects += 1;
-    unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) != 0 }
+    #[cfg(windows)]
+    {
+        let mut old = 0u32;
+        unsafe { VirtualProtect(lo as _, (hi - lo) as usize, prot, &mut old) != 0 }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (protect_raw: `resolve` runs in the fault path (fault -> resolve),
+        // so the mprotect must not take the shadow write lock; a free lock
+        // updates the map, a busy one skips the update.)
+        crate::os::vm::protect_raw(lo, (hi - lo) as usize, crate::os::vm::host_prot(prot)).is_ok()
+    }
 }
 
 /// Runs `f` with the state locked when no tracked range overlaps [lo, hi):
@@ -485,9 +509,19 @@ pub fn fault(addr: u64, exec: bool) -> bool {
         }
     }
     // (Raced with another thread resolving or dropping the range.)
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_GUARD == 0 && mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
+    #[cfg(windows)]
+    {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        n != 0 && mbi.State == MEM_COMMIT && mbi.Protect & PAGE_GUARD == 0 && mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (Accessible = committed and readable; no PAGE_GUARD analogue. Both
+        // checks are signal-safe: vm::query is a shadow try_read, vm::readable
+        // a pipe write.)
+        crate::os::vm::query(addr).map(|(_, _, p)| p != 0).unwrap_or(false) && crate::os::vm::readable(addr, 16)
+    }
 }
 
 /// Report line.

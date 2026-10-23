@@ -97,6 +97,23 @@ pub fn protect(addr: u64, len: usize, prot: i32) -> Result<(), u32> {
     Ok(())
 }
 
+/// `protect` from the fault handler: the mprotect still runs, but the shadow
+/// map is updated with a `try_write` only - the write lock must not be taken
+/// there (another thread may hold it changing a protection, and blocking a
+/// signal handler on it would deadlock). When the lock is busy the shadow
+/// update is skipped: a concurrent protection change is being made for this
+/// same range anyway, and the next `protect`/`commit`/`decommit` refreshes
+/// the map.
+pub fn protect_raw(addr: u64, len: usize, prot: i32) -> Result<(), u32> {
+    if unsafe { libc::mprotect(addr as *mut libc::c_void, len, prot) } != 0 {
+        return Err(crate::os::last_error());
+    }
+    if let Some(mut m) = SHADOW.try_write() {
+        shadow_insert_unlocked(&mut m, addr, addr + len as u64, prot);
+    }
+    Ok(())
+}
+
 /// Host-allocated committed memory (the arena, the TLS areas): the kernel
 /// chooses the address (the VirtualAlloc(null, ...) cases). 0 on failure.
 pub fn alloc(len: usize, prot: i32) -> u64 {
@@ -225,9 +242,11 @@ fn shadow_insert(start: u64, end: u64, prot: i32) {
         return;
     }
     let mut m = SHADOW.write();
-    // (Every stored range is disjoint, so at most one range starts inside
-    // [start, end) on each side. Remove the overlapping ones, keeping the
-    // outside parts (with their original keys).)
+    shadow_insert_unlocked(&mut m, start, end, prot);
+}
+
+/// The map update of `shadow_insert`, on an already-held write lock.
+fn shadow_insert_unlocked(m: &mut BTreeMap<u64, (u64, i32)>, start: u64, end: u64, prot: i32) {
     let keys: Vec<u64> = m
         .range(..end)
         .filter(|&(_, &(e, _))| e > start)
