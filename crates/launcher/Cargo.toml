@@ -37,4 +37,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+eframe = "0.33.3"
 libc = "0.2"
+rfd = "0.17.2"

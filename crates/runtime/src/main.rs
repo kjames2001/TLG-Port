@@ -22,6 +22,7 @@ mod hle;
 mod input;
 mod loader;
 mod mem;
+mod os;
 mod pacing;
 mod padhid;
 mod patch;
