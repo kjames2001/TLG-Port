@@ -19,6 +19,12 @@ smallvec = "1.16"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std", "debug"] }
 rspirv = "0.13"
 miniz_oxide = "0.8"
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt", "code_asm"] }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Media_MediaFoundation",
@@ -27,7 +33,6 @@ windows = { version = "0.61", features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
 ] }
-iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt", "code_asm"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Memory",
@@ -53,5 +58,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_IO",
 ] }
 
-[build-dependencies]
-cc = "1"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
