@@ -164,12 +164,35 @@ fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
 
 /// Only one game process at a time (both would write the same saves).
 fn single_instance() -> bool {
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = "Local\\tlg-the-last-guardian-runtime".encode_utf16().chain([0]).collect();
-    let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    // (The handle stays open for the process lifetime.)
-    !h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let name: Vec<u16> = "Local\\tlg-the-last-guardian-runtime".encode_utf16().chain([0]).collect();
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        // (The handle stays open for the process lifetime.)
+        !h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (flock(LOCK_EX | LOCK_NB) on tlg.lock in the temp dir; the fd is
+        // leaked for the process lifetime so the lock outlives the File handle.)
+        let path = std::env::temp_dir().join("tlg.lock");
+        let Ok(f) = std::fs::OpenOptions::new().create(true).write(true).open(&path) else {
+            return true; // (Could not create the lock file: assume we are alone.)
+        };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+        let r = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if r == 0 {
+            // (Leak the fd: dropping it would release the flock.)
+            std::mem::forget(f);
+            true
+        } else {
+            // (EWOULDBLOCK: another process holds the lock.)
+            std::mem::forget(f);
+            false
+        }
+    }
 }
 
 /// The game's code runs on this CPU as it is, with instructions of the PS4's
@@ -204,7 +227,8 @@ fn cpu_check() {
 }
 
 /// Per-monitor DPI awareness (v2): the window's pixels are the screen's,
-/// not scaled by Windows.
+/// not scaled by Windows. A no-op on Linux (X11 is unscaled); not defined there.
+#[cfg(windows)]
 fn dpi_aware() {
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     unsafe {
@@ -519,12 +543,17 @@ pub fn fatal_exit(code: u32, reason: &str) -> ! {
     hle::libs::savedata::wait_writes(Duration::from_millis(1500));
     // (A display mode switched for exclusive fullscreen goes back.)
     gpu::vk::window::restore_display();
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
+    #[cfg(windows)]
+    {
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    #[cfg(target_os = "linux")]
+    unsafe { libc::_exit(code as i32) }
 }
 
 /// Player-facing startup failure: logged, shown (with dialogs on), exit.
@@ -565,12 +594,17 @@ pub fn shutdown(code: i32) -> ! {
     write_pgo_profile();
     info!("shutdown with status {code}\n{}", thread_summary());
     crate::log::flush();
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
+    #[cfg(windows)]
+    {
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-    }
+    #[cfg(target_os = "linux")]
+    unsafe { libc::_exit(code) }
 }
 
 fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
@@ -603,6 +637,10 @@ fn read_proc_param(m: &loader::LoadedModule) -> (u64, String, i32) {
 }
 
 fn main() {
+    // (Every host thread that may run guest code needs its GS-based TEB block
+    // and alternate signal stack first; the main thread is one of them.)
+    #[cfg(target_os = "linux")]
+    crate::os::linux::thread_init();
     // The guest address range must be reserved before the process grows.
     if let Err(e) = mem::reserve_guest_range() {
         eprintln!("{e}");
@@ -615,9 +653,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+    #[cfg(windows)]
     if std::env::args().any(|a| a == "--decode-at9" || a == "--probe-media") {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS) };
     }
+    #[cfg(windows)]
     dpi_aware();
     let cfg = parse_args();
     let setting_errors = config::init(cfg.paths.clone(), cfg.safe_mode, cfg.dialogs);
@@ -677,11 +717,33 @@ fn main() {
     // TLG_CPU_AFFINITY=<hex mask>: run on those logical CPUs only (e.g. 0xfff:
     // six cores with SMT, to measure a smaller CPU than the host's).
     if let Some(mask) = std::env::var("TLG_CPU_AFFINITY").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()) {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
-        if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } != 0 {
-            info!("CPU affinity {mask:#x} ({} logical CPUs)", mask.count_ones());
-        } else {
-            warn!("TLG_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessAffinityMask};
+            if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } != 0 {
+                info!("CPU affinity {mask:#x} ({} logical CPUs)", mask.count_ones());
+            } else {
+                warn!("TLG_CPU_AFFINITY {mask:#x}: SetProcessAffinityMask failed");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // (sched_setaffinity: build a cpuset from the mask's bits.)
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::CPU_ZERO(&mut set) };
+            let nbits = std::mem::size_of::<libc::cpu_set_t>() * 8;
+            let m = mask as u64;
+            let mut i = 0u32;
+            while i < nbits as u32 && m >> i & 1 != 0 {
+                unsafe { libc::CPU_SET(i as usize, &mut set) };
+                i += 1;
+            }
+            let n = (0u32..nbits as u32).filter(|&i| m >> i & 1 != 0).count();
+            if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set as *const _) } == 0 {
+                info!("CPU affinity {mask:#x} ({n} logical CPUs)");
+            } else {
+                warn!("TLG_CPU_AFFINITY {mask:#x}: sched_setaffinity failed ({})", crate::os::last_error());
+            }
         }
     }
     {

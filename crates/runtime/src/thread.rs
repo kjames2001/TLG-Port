@@ -122,12 +122,17 @@ pub fn dump_threads(why: &str) {
 /// name (`cpu` control command): who shares the cores and the power budget
 /// with the command processors.
 pub fn cpu_report() {
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    #[cfg(windows)]
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
+    #[cfg(windows)]
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
     static LAST: Mutex<Option<(std::time::Instant, std::collections::HashMap<u32, u64>)>> = Mutex::new(None);
+    #[cfg(windows)]
     let ft = |f: &FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     let mut now: std::collections::HashMap<u32, (String, u64)> = std::collections::HashMap::new();
+    #[cfg(windows)]
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -161,6 +166,34 @@ pub fn cpu_report() {
             ok = Thread32Next(snap, &mut e) != 0;
         }
         CloseHandle(snap);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // (Each thread's CPU time: /proc/self/task/<tid>/stat fields 14/15
+        // (utime, stime, clock ticks); the name from its comm, like the
+        // thread description above.)
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+        if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+            for e in rd.flatten() {
+                let tid = e.file_name().to_string_lossy().to_string();
+                let Ok(tid_n) = tid.parse::<u32>() else { continue };
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid_n}/stat")) else { continue };
+                // (The comm field may hold spaces and parentheses: the last
+                // ')' ends it, and the fields after it start at "state".)
+                let Some(rest) = stat.rsplit_once(')') else { continue };
+                let f: Vec<&str> = rest.1.split_whitespace().collect();
+                if f.len() < 13 {
+                    continue;
+                }
+                let ok = |i: usize| -> u64 { f[i].parse::<u64>().unwrap_or(0) };
+                let cpu = (ok(11) + ok(12)) * (10_000_000 / hz);
+                let name = std::fs::read_to_string(format!("/proc/self/task/{tid_n}/comm"))
+                    .map(|s| s.trim_end_matches('\0').to_string())
+                    .unwrap_or_default();
+                let name = if name.is_empty() { format!("tid {tid_n}") } else { name };
+                now.insert(tid_n, (name, cpu));
+            }
+        }
     }
     let mut last = LAST.lock();
     let (since, prev) = last.take().unwrap_or_else(|| (crate::log::start_instant(), std::collections::HashMap::new()));
@@ -248,8 +281,13 @@ pub fn place_by_name(name: &str) {
     }
     let sets = GPU_SETS.lock().clone();
     if !sets.is_empty() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) };
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+            unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) };
+        }
+        #[cfg(target_os = "linux")]
+        set_affinity(0, &sets);
     }
 }
 
@@ -266,6 +304,7 @@ pub fn place_by_name(name: &str) {
 /// among them - on the cores of the other caches; 1 whenever there are
 /// two caches, -1 when each side has at least 8 logical processors.
 /// Returns what it did.
+#[cfg(windows)]
 pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, THREADENTRY32, TH32CS_SNAPTHREAD, Thread32First, Thread32Next};
@@ -416,16 +455,205 @@ pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
     }
 }
 
+/// Rebinds the process's other guest threads to the given logical processors
+/// (Linux stand-in for SetThreadSelectedCpuSets/SetProcessDefaultCpuSets):
+/// threads whose name `special` picks get `cs` instead when it is not empty.
+#[cfg(target_os = "linux")]
+fn others_linux(sets: &[u32], cs: &[u32], special: &dyn Fn(&str) -> bool) -> u32 {
+    let mut n = 0;
+    let me = unsafe { libc::gettid() };
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    for e in rd.flatten() {
+        let Ok(tid) = e.file_name().to_string_lossy().to_string().parse::<u32>() else { continue };
+        if tid as i32 == me {
+            continue;
+        }
+        // (Its name, from /proc/<tid>/comm; the guest thread list is the
+        // source of truth, comm is just a best-effort label here.)
+        let name = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+            .map(|s| s.trim_end_matches('\0').to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let use_set = if !cs.is_empty() && special(&name) { cs } else { sets };
+        n += if set_affinity(tid, use_set) { 1 } else { 0 };
+    }
+    n
+}
+
+/// The physical-core dedication on Linux (the GetSystemCpuSetInformation-based
+/// version above is Windows-only): the topology comes from
+/// /sys/devices/system/cpu/cpu*/topology, the thread and process affinities
+/// from sched_setaffinity. Linux has no CPU sets or ideal processor: soft
+/// mode pins the calling thread to all processors (a hint the kernel ignores
+/// for placement, reported as best effort), and the CCD split gives our GPU
+/// threads the near-cache set while the process default takes the far one.
+#[cfg(target_os = "linux")]
+pub fn dedicate_core(core: i64, soft: bool, cs_core: i64, ccd: i64) -> String {
+    // (The process's other threads take the process affinity we set; threads
+    // created after this call take it as their default too.)
+    if core < 0 && core != -2 {
+        let mask = process_mask();
+        let all: Vec<u32> = (0..64u32).filter(|&i| mask >> i & 1 != 0).collect();
+        // (Null CPU set on Windows = every processor: restore the full mask
+        // for the calling thread (pid 0) and the process default.)
+        let _ = set_affinity(0, &all);
+        let n = others_linux(&all, &[], &|_| false);
+        return format!("every core shared again ({n} threads)");
+    }
+    let sets = cpu_topology();
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if sets.is_empty() {
+        ONCE.call_once(|| crate::warn!("dedicate_core: CPU topology unavailable (/sys/devices/system/cpu/cpu*/topology): the core dedication is skipped"));
+        return "CPU topology unavailable".to_string();
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.2).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    let c = if core == -2 {
+        let Some(&c) = cores.last() else { return "no cores listed".into() };
+        if sets.iter().filter(|s| s.2 != c).count() < 6 {
+            return format!("left to the OS ({} logical processors)", sets.len());
+        }
+        c
+    } else {
+        let Some(&c) = cores.get(core as usize) else {
+            return format!("no core {core} ({} cores)", cores.len())
+        };
+        c
+    };
+    let mine: Vec<u32> = sets.iter().filter(|s| s.2 == c).map(|s| s.0).collect();
+    let cc = match cs_core {
+        -2 => cores.iter().copied().find(|&x| x > c).or(cores.iter().copied().find(|&x| x != c)),
+        n if n >= 0 => cores.get(n as usize).copied().filter(|&x| x != c),
+        _ => None,
+    };
+    let cs: Vec<u32> = cc.map(|cc| sets.iter().filter(|s| s.2 == cc).map(|s| s.0).collect()).unwrap_or_default();
+    let rest: Vec<u32> = sets.iter().filter(|s| s.2 != c && Some(s.2) != cc).map(|s| s.0).collect();
+    if mine.is_empty() || rest.is_empty() {
+        return format!("core {core}: nothing to split");
+    }
+    let gpu_threads = |n: &str| gpu_side(n);
+    let cs_threads = |n: &str| n.starts_with("GPU-acb") || n == "GPU-complete";
+    let (rest, cs, split) = match sets.iter().find(|s| s.2 == c).map(|s| s.4) {
+        Some(l) if ccd != 0 => {
+            let near: Vec<u32> = sets.iter().filter(|s| s.4 == l && s.2 != c).map(|s| s.0).collect();
+            let far: Vec<u32> = sets.iter().filter(|s| s.4 != l).map(|s| s.0).collect();
+            let min = if ccd == 1 { 1 } else { 8 };
+            if near.len() < min || far.len() < min {
+                (rest, cs, false)
+            } else {
+                (far, near, true)
+            }
+        }
+        _ => (rest, cs, false),
+    };
+    *GPU_SETS.lock() = if split { cs.clone() } else { Vec::new() };
+    // (Soft: no ideal-processor API; give it the whole set, best effort.)
+    let all: Vec<u32> = sets.iter().map(|s| s.0).collect();
+    let ok1 = set_affinity(0, if soft { &all } else { &mine });
+    let mut pset: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_ZERO(&mut pset) };
+    let nbits = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    for &c2 in &rest {
+        if (c2 as usize) < nbits {
+            unsafe { libc::CPU_SET(c2 as usize, &mut pset) };
+        }
+    }
+    let ok2 = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &pset as *const _) } == 0;
+    let n = others_linux(&rest, &cs, if split { &gpu_threads } else { &cs_threads });
+    let lps: Vec<u8> = sets.iter().filter(|s| s.2 == c).map(|s| s.1).collect();
+    let cs_lps: Vec<u8> = if split {
+        sets.iter().filter(|s| cs.contains(&s.0)).map(|s| s.1).collect()
+    } else {
+        sets.iter().filter(|s| Some(s.2) == cc).map(|s| s.1).collect()
+    };
+    let what = if split { "our GPU threads" } else { "compute CPs and completion" };
+    format!("the core of logical processors {lps:?} dedicated{}{}: thread {ok1}, process default {ok2}, {n} other threads on the other {} sets", if soft { " (preferred only)" } else { "" }, if cs.is_empty() { String::new() } else { format!(", {what} on {cs_lps:?}") }, rest.len())
+}
+
 /// The logical processors of processor group 0 the process may run on (its
 /// affinity mask; all bits when it cannot be read).
 pub fn process_mask() -> u64 {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
-    let (mut process, mut system) = (0usize, 0usize);
-    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0 && process != 0 {
-        process as u64
-    } else {
-        u64::MAX
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+        let (mut process, mut system) = (0usize, 0usize);
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } != 0 && process != 0 {
+            process as u64
+        } else {
+            u64::MAX
+        }
     }
+    #[cfg(target_os = "linux")]
+    {
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set as *mut _) } != 0 {
+            return u64::MAX;
+        }
+        let mut mask = 0u64;
+        let nbits = std::mem::size_of::<libc::cpu_set_t>() * 8;
+        let nbits = nbits.min(64);
+        for i in 0..nbits {
+            if unsafe { libc::CPU_ISSET(i, &mut set) } {
+                mask |= 1u64 << i;
+            }
+        }
+        mask
+    }
+}
+
+/// Sets the affinity of `tid` (0 = the calling thread) to the given logical
+/// processors (best effort; a failure is a no-op). Linux only.
+#[cfg(target_os = "linux")]
+fn set_affinity(tid: u32, cpus: &[u32]) -> bool {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let nbits = std::mem::size_of::<libc::cpu_set_t>() * 8;
+    for &c in cpus {
+        if (c as usize) < nbits {
+            unsafe { libc::CPU_SET(c as usize, &mut set) };
+        }
+    }
+    (unsafe { libc::sched_setaffinity(tid as i32, std::mem::size_of::<libc::cpu_set_t>(), &set as *const _) }) == 0
+}
+
+/// The physical-core and cache (die) groups of the logical processors the
+/// process may run on, from /sys/devices/system/cpu/cpu*/topology
+/// (Windows: GetSystemCpuSetInformation). Each entry is
+/// (id, logical processor, physical core, efficiency class, last-level cache).
+/// Returns an empty vector when the topology cannot be read.
+#[cfg(target_os = "linux")]
+fn cpu_topology() -> Vec<(u32, u8, u8, u8, u8)> {
+    let mask = process_mask();
+    let mut out = Vec::new();
+    let mut c = 0u32;
+    while (c as u64) < 64 && mask >> c & 1 != 0 {
+        let core: i32 = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/topology/core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
+        // (Ryzen CCD / hybrid die: the closest shared L3 index, exposed as the
+        // "die" / cluster id when present; 0 when there is no such grouping.)
+        let llc = [
+            format!("/sys/devices/system/cpu/cpu{c}/topology/die_id"),
+            format!("/sys/devices/system/cpu/cpu{c}/topology/cluster_id"),
+        ]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<i32>().ok()))
+        .unwrap_or(0);
+        if core < 0 {
+            return Vec::new();
+        }
+        out.push((c, c as u8, core as u8, 0, llc as u8));
+        if c == u32::MAX {
+            break;
+        }
+        c += 1;
+    }
+    out
 }
 
 /// Spin-wait defaults for the logical processors the process has (`tune
@@ -456,8 +684,27 @@ pub fn apply_cpu_budget() -> u32 {
 /// critical path, while the title's job workers poll their queue lock on
 /// every core they get.
 pub fn raise_priority() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+    #[cfg(target_os = "linux")]
+    set_priority(0, -5); // (above normal)
+}
+
+/// Sets a thread's priority as a Linux nice value (0 = the calling thread):
+/// above normal = -5, highest = -10, time critical = -15 (Windows
+/// THREAD_PRIORITY_*). Best effort: a failure (usually EPERM, not root) is
+/// logged once at debug.
+#[cfg(target_os = "linux")]
+fn set_priority(tid: u32, nice: i32) {
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, nice) } != 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::debug!("setpriority(nice {nice}) failed ({}): host priorities are best effort on Linux", crate::os::last_error());
+        });
+    }
 }
 
 /// Whether a guest thread of SceKernel priority `prio` (256 highest .. 767
@@ -477,22 +724,37 @@ pub fn apply_guest_priority(prio: i32) {
 /// Every running guest thread's host priority again for the current
 /// `tune::GUEST_PRIO` (after `tune guest_prio`, for A/B within a run).
 pub fn reapply_guest_priorities() {
-    use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION};
     let threads: Vec<&'static GuestThread> = THREADS.lock().clone();
     let mut n = 0;
-    for t in threads {
-        let tid = t.host_tid.load(Ordering::SeqCst) as u32;
-        if tid == 0 || t.exited.lock().is_some() {
-            continue;
-        }
-        let up = guest_raised(t.priority.load(Ordering::Relaxed));
-        unsafe {
-            let h = OpenThread(THREAD_SET_INFORMATION, 0, tid);
-            if !h.is_null() {
-                SetThreadPriority(h, if up { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
-                windows_sys::Win32::Foundation::CloseHandle(h);
-                n += u32::from(up);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{OpenThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION};
+        for t in threads {
+            let tid = t.host_tid.load(Ordering::SeqCst) as u32;
+            if tid == 0 || t.exited.lock().is_some() {
+                continue;
             }
+            let up = guest_raised(t.priority.load(Ordering::Relaxed));
+            unsafe {
+                let h = OpenThread(THREAD_SET_INFORMATION, 0, tid);
+                if !h.is_null() {
+                    SetThreadPriority(h, if up { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL });
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                    n += u32::from(up);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for t in threads {
+            let tid = t.host_tid.load(Ordering::SeqCst) as u32;
+            if tid == 0 || t.exited.lock().is_some() {
+                continue;
+            }
+            let up = guest_raised(t.priority.load(Ordering::Relaxed));
+            set_priority(tid, if up { -5 } else { 0 });
+            n += u32::from(up);
         }
     }
     crate::info!("guest thread priorities: {n} above normal (guest_prio {})", crate::tune::get(crate::tune::GUEST_PRIO));
@@ -503,7 +765,20 @@ pub fn reapply_guest_priorities() {
 /// run into halfway. `f` must not take locks a guest thread may hold or
 /// allocate (a suspended thread may hold the heap's lock); nothing here
 /// allocates once the first thread is suspended.
+///
+/// On Linux there is no SuspendThread/GetThreadContext: the guest threads are
+/// not held (diagnostics-only feature; one warn) and `f` runs as is.
 pub fn hold_guest_threads<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "linux")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::warn!("hold_guest_threads: SuspendThread/GetThreadContext are not available on Linux; the guest threads are not held");
+        });
+        f()
+    }
+    #[cfg(windows)]
+    {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
@@ -553,19 +828,38 @@ pub fn hold_guest_threads<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     r
+    }
 }
 
 /// The current thread at raised (`raise_priority`) or normal priority.
 pub fn set_raised_priority(raised: bool) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
-    unsafe { SetThreadPriority(GetCurrentThread(), if raised { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+        unsafe { SetThreadPriority(GetCurrentThread(), if raised { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+    }
+    #[cfg(target_os = "linux")]
+    set_priority(0, if raised { -5 } else { 0 });
 }
 
 /// Samples where every guest thread is for `ms` milliseconds (about once a
 /// millisecond, on a thread of its own) and logs each thread's hottest
 /// locations: guest code by module offset (64-byte buckets), otherwise the
 /// HLE call it is in. No lock is taken while a thread is suspended.
+///
+/// Linux has no GetThreadContext/SuspendThread register capture (diagnostics
+/// only): one warn and no samples.
 pub fn sample_threads(ms: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::warn!("sample_threads: SuspendThread/GetThreadContext register capture is not available on Linux; no samples");
+        });
+        return;
+    }
+    #[cfg(windows)]
+    {
     let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
         use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
@@ -623,6 +917,7 @@ pub fn sample_threads(ms: u64) {
         }
         crate::info!("{s}");
     });
+    }
 }
 
 impl GuestThread {
@@ -686,7 +981,15 @@ pub fn enter(t: &'static GuestThread) {
     CURRENT.with(|c| c.set(Some(t)));
     crate::tls::set_current_tp(t.tp.load(Ordering::SeqCst));
     crate::log::set_thread_name(&t.name());
-    t.host_tid.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as u64, Ordering::SeqCst);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        t.host_tid.store(unsafe { GetCurrentThreadId() } as u64, Ordering::SeqCst);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        t.host_tid.store(crate::os::linux::current_tid(), Ordering::SeqCst);
+    }
 }
 
 /// Runs guest code `entry(a0, a1)` on the current (already entered) thread.
@@ -751,27 +1054,52 @@ pub fn run_key_destructors(t: &'static GuestThread) {
 /// Creates a host thread whose whole stack is committed up front. PS4 code does
 /// not probe the stack, so lazily grown (guard-page) Windows stacks would fault
 /// when a large frame is touched below the guard page.
+///
+/// On Linux the thread calls `os::thread_init` (its TEB block + alternate
+/// signal stack) before running `f`, and the name is truncated to 15 bytes
+/// (`pthread_setname_np`'s limit).
 pub fn spawn_host(name: &str, stack_size: usize, f: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
-    use windows_sys::Win32::System::Threading::{CreateThread, SetThreadDescription};
-    unsafe extern "system" fn proc_(param: *mut std::ffi::c_void) -> u32 {
-        let f = unsafe { Box::from_raw(param as *mut Box<dyn FnOnce() + Send>) };
-        f();
-        0
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CreateThread, SetThreadDescription};
+        unsafe extern "system" fn proc_(param: *mut std::ffi::c_void) -> u32 {
+            let f = unsafe { Box::from_raw(param as *mut Box<dyn FnOnce() + Send>) };
+            f();
+            0
+        }
+        let stack = (stack_size + 0xFFFF) & !0xFFFF;
+        let param = Box::into_raw(Box::new(f)) as *mut std::ffi::c_void;
+        let mut tid = 0u32;
+        let h = unsafe { CreateThread(std::ptr::null(), stack, Some(proc_), param, 0, &mut tid) };
+        if h.is_null() {
+            drop(unsafe { Box::from_raw(param as *mut Box<dyn FnOnce() + Send>) });
+            return Err(std::io::Error::last_os_error());
+        }
+        let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetThreadDescription(h, wname.as_ptr());
+            windows_sys::Win32::Foundation::CloseHandle(h);
+        }
+        Ok(())
     }
-    let stack = (stack_size + 0xFFFF) & !0xFFFF;
-    let param = Box::into_raw(Box::new(f)) as *mut std::ffi::c_void;
-    let mut tid = 0u32;
-    let h = unsafe { CreateThread(std::ptr::null(), stack, Some(proc_), param, 0, &mut tid) };
-    if h.is_null() {
-        drop(unsafe { Box::from_raw(param as *mut Box<dyn FnOnce() + Send>) });
-        return Err(std::io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // (Name truncated to 15 bytes on a char boundary for pthread_setname_np.)
+        let mut name = name.to_string();
+        if name.len() > 15 {
+            name.truncate(15);
+            while !name.is_char_boundary(name.len()) {
+                name.pop();
+            }
+        }
+        let f = Box::new(f);
+        std::thread::Builder::new().name(name).stack_size(stack_size).spawn(move || {
+            crate::os::linux::thread_init();
+            let f = f;
+            f();
+        })
+        .map(|_| ())
     }
-    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        SetThreadDescription(h, wname.as_ptr());
-        windows_sys::Win32::Foundation::CloseHandle(h);
-    }
-    Ok(())
 }
 
 /// Starts a host thread that runs a guest thread function.

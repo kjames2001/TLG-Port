@@ -3,6 +3,7 @@
 pub mod context;
 pub mod signals;
 pub mod teb;
+pub mod vm;
 
 pub use context::Context;
 

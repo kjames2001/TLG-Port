@@ -432,6 +432,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
             .map_err(|e| format!("{}: protect patch data: {e:?}", m.name))?;
     }
     drop(st);
+    #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
@@ -439,6 +440,9 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
             m.size as usize,
         );
     }
+    // (x86 on Linux needs no instruction-cache flush after patching code:
+    // the kernel's mmap/mprotect of guest pages keeps the I-cache coherent
+    // for host-generated code; the guest range is ours, not a JIT cache.)
     Ok(stats)
 }
 

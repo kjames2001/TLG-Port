@@ -10,6 +10,7 @@
 
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::*;
 
 pub const GUEST_BASE: u64 = 0x4_0000_0000; // 16 GiB
@@ -170,6 +171,7 @@ pub fn align_down(v: u64, a: u64) -> u64 {
     if a <= 1 { v } else { v & !(a - 1) }
 }
 
+#[cfg(windows)]
 pub fn win_prot(prot: u32) -> u32 {
     let cpu = prot & 7;
     let gpu_rw = prot & (PROT_GPU_READ | PROT_GPU_WRITE) != 0;
@@ -185,18 +187,26 @@ pub fn win_prot(prot: u32) -> u32 {
     }
 }
 
+#[cfg(windows)]
 fn last_error() -> u32 {
     unsafe { windows_sys::Win32::Foundation::GetLastError() }
+}
+#[cfg(target_os = "linux")]
+fn last_error() -> u32 {
+    crate::os::last_error()
 }
 
 /// The guest range is reserved with write watching (see `harvest_writes`).
 pub static WRITE_WATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
 const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+#[cfg(windows)]
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
 /// Reserves the whole guest range. Must run before anything else allocates widely.
 /// With write watching (default; TLG_WRITE_WATCH=0 disables it) the OS records
 /// written pages, which lets the renderer skip re-validating unchanged textures.
+#[cfg(windows)]
 pub fn reserve_guest_range() -> Result<(), String> {
     let size = (GUEST_END - GUEST_BASE) as usize;
     let mut p = std::ptr::null_mut();
@@ -227,7 +237,27 @@ pub fn reserve_guest_range() -> Result<(), String> {
     Ok(())
 }
 
+/// (Linux: no MEM_WRITE_WATCH in the kernel; the renderer's hashing fallback
+/// covers it, and `WRITE_WATCH` stays false.)
+#[cfg(target_os = "linux")]
+pub fn reserve_guest_range() -> Result<(), String> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if std::env::var("TLG_WRITE_WATCH").map(|v| v != "0").unwrap_or(true) {
+        ONCE.call_once(|| {
+            crate::info!("write watching is not available on Linux (no MEM_WRITE_WATCH); textures are validated by hashing");
+        });
+    }
+    if crate::os::vm::reserve(GUEST_BASE, (GUEST_END - GUEST_BASE) as usize).is_err() {
+        let e = crate::os::last_error();
+        return Err(format!("reserving guest range failed (error {e}); occupied: {}", occupied(GUEST_BASE, GUEST_END)));
+    }
+    crate::os::vm::reserve(LOW_BASE, (LOW_END - LOW_BASE) as usize).map_err(|e| {
+        format!("reserving the module window {LOW_BASE:#x}-{LOW_END:#x} failed (error {e}): {}", occupied(LOW_BASE, LOW_END))
+    })
+}
+
 /// What occupies [lo, hi) (diagnostics for a failed reservation).
+#[cfg(windows)]
 fn occupied(lo: u64, hi: u64) -> String {
     {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -245,6 +275,33 @@ fn occupied(lo: u64, hi: u64) -> String {
         }
         format!("{busy:?}")
     }
+}
+
+/// (Linux: the mappings the kernel holds in the range, from /proc/self/maps;
+/// PROT_NONE reservations are shown as "guest-reserve".)
+#[cfg(target_os = "linux")]
+fn occupied(lo: u64, hi: u64) -> String {
+    let mut busy = Vec::new();
+    if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let range = parts.next().unwrap_or_default();
+            let prot = parts.next().unwrap_or_default();
+            let name = parts.filter(|t| !t.is_empty()).last().unwrap_or_default();
+            let Some((a, b)) = range.split_once('-') else { continue };
+            let (a, b) = (u64::from_str_radix(a, 16).unwrap_or(0), u64::from_str_radix(b, 16).unwrap_or(0));
+            if b <= lo || a >= hi {
+                continue;
+            }
+            let what = match name {
+                s if s.is_empty() && prot.starts_with("---") => "guest-reserve",
+                s => s,
+            };
+            busy.push(format!("{:#x}+{:#x} {} ({})", a, b - a, prot, what));
+        }
+    }
+    let ranges = crate::os::vm::ranges(lo, hi);
+    format!("{busy:?} committed: {ranges:?}")
 }
 
 /// Appends to `out` the host pages (4 KiB) of [addr, addr+len) written since
@@ -292,36 +349,45 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     if !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(addr, len) {
         return false;
     }
-    let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
-    let forgetting = FORGETTING.lock();
-    let lo = addr & !0xFFF;
-    let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
-    let cap = ((hi - lo) >> 12) as usize;
-    HARVESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    HARVEST_PAGES.fetch_add(cap as u64, std::sync::atomic::Ordering::Relaxed);
-    // (GetWriteWatch fills the entries it reports; no need to zero them.)
-    if buf.len() < cap {
-        buf.resize(cap, 0);
+    #[cfg(windows)]
+    {
+        let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
+        let forgetting = FORGETTING.lock();
+        let lo = addr & !0xFFF;
+        let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
+        let cap = ((hi - lo) >> 12) as usize;
+        HARVESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HARVEST_PAGES.fetch_add(cap as u64, std::sync::atomic::Ordering::Relaxed);
+        // (GetWriteWatch fills the entries it reports; no need to zero them.)
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        let mut count = cap;
+        let mut granularity = 0u32;
+        let r = {
+            let _h = HARVEST_LOCK.lock();
+            let t0 = std::time::Instant::now();
+            let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
+            HARVEST_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            r
+        };
+        if r != 0 {
+            return false;
+        }
+        if forgetting.is_empty() {
+            out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
+        } else {
+            // (Host writes being forgotten: whole pages inside such a range.)
+            out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64).filter(|&p| !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b)));
+        }
+        true
     }
-    let mut count = cap;
-    let mut granularity = 0u32;
-    let r = {
-        let _h = HARVEST_LOCK.lock();
-        let t0 = std::time::Instant::now();
-        let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, lo as _, (hi - lo) as usize, buf.as_mut_ptr() as *mut *mut core::ffi::c_void, &mut count, &mut granularity) };
-        HARVEST_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        r
-    };
-    if r != 0 {
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        // (No write watching on Linux: the callers' hashing fallback covers
+        // the range.)
+        false
     }
-    if forgetting.is_empty() {
-        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64));
-    } else {
-        // (Host writes being forgotten: whole pages inside such a range.)
-        out.extend(buf[..count.min(cap)].iter().map(|&p| p as u64).filter(|&p| !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b)));
-    }
-    true
 }
 
 /// Forgets the OS's records of writes to the pages wholly inside
@@ -331,6 +397,7 @@ pub fn reset_write_watch(addr: u64, len: u64) {
     if hi <= lo || !WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) || !is_guest(lo, hi - lo) {
         return;
     }
+    #[cfg(windows)]
     unsafe {
         ResetWriteWatch(lo as _, (hi - lo) as usize);
     }
@@ -347,32 +414,58 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // commit limit, to test what the player sees.)
     static REFUSE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let refuse = *REFUSE.get_or_init(|| std::env::var("TLG_REFUSE_COMMIT").ok().and_then(|v| v.parse::<u64>().ok()).map_or(0, |m| m << 20));
+    // Commits one range: true on success; on failure records the OS error
+    // (Windows: via SetLastError, the commit-limit errors 1455/8/14; Linux:
+    // ENOMEM). `short` classifies it as the commit limit.
+    #[cfg(windows)]
+    let commit_once = || -> bool {
+        if refuse != 0 && size >= refuse {
+            unsafe { windows_sys::Win32::Foundation::SetLastError(1455) };
+            false
+        } else {
+            let p = unsafe { VirtualAlloc(addr as _, size as usize, MEM_COMMIT, win_prot(prot)) };
+            if p.is_null() {
+                false
+            } else {
+                true
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let commit_once = || -> bool {
+        if refuse != 0 && size >= refuse {
+            return false;
+        }
+        crate::os::vm::commit(addr, size as usize, crate::os::vm::host_prot(prot))
+    };
+    #[cfg(windows)]
+    let short = |e: u32| matches!(e, 1455 | 8 | 14); // (ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY)
+    #[cfg(target_os = "linux")]
+    let short = |e: u32| e == libc::ENOMEM as u32;
     let mut tries = 0;
     loop {
-        let p = if refuse != 0 && size >= refuse {
-            unsafe { windows_sys::Win32::Foundation::SetLastError(1455) };
-            std::ptr::null_mut()
-        } else {
-            unsafe { VirtualAlloc(addr as _, size as usize, MEM_COMMIT, win_prot(prot)) }
-        };
-        if !p.is_null() {
+        if commit_once() {
             if tries > 0 {
                 crate::info!("memory: {size:#x} bytes at {addr:#x} committed after {tries} retries");
             }
             return Ok(());
         }
         let e = last_error();
-        // (ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY)
-        let short = matches!(e, 1455 | 8 | 14);
-        if !short || tries == 12 {
-            if short {
+        if !short(e) || tries == 12 {
+            if short(e) {
                 COMMIT_REFUSED.store(size, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(windows)]
                 crate::error!("memory: Windows refused to commit {size:#x} bytes at {addr:#x} (error {e}: its commit limit, RAM plus page file, is reached)");
+                #[cfg(target_os = "linux")]
+                crate::error!("memory: the OS refused to commit {size:#x} bytes at {addr:#x} (error {e}: its commit limit, RAM plus swap, is reached)");
             }
             return Err(MemError::HostFailure(e));
         }
         if tries == 0 {
+            #[cfg(windows)]
             crate::warn!("memory: committing {size:#x} bytes at {addr:#x} failed with error {e} (commit limit): retrying while Windows grows its page file");
+            #[cfg(target_os = "linux")]
+            crate::warn!("memory: committing {size:#x} bytes at {addr:#x} failed with error {e} (commit limit): retrying while the kernel grows its swap space");
         }
         tries += 1;
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -380,15 +473,23 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
 }
 
 fn host_decommit(addr: u64, size: u64) {
+    #[cfg(windows)]
     unsafe {
         VirtualFree(addr as _, size as usize, MEM_DECOMMIT);
     }
+    #[cfg(target_os = "linux")]
+    crate::os::vm::decommit(addr, size as usize);
 }
 
 pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
-    let mut old = 0u32;
-    let ok = unsafe { VirtualProtect(addr as _, size as usize, win_prot(prot), &mut old) };
-    if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
+    #[cfg(windows)]
+    {
+        let mut old = 0u32;
+        let ok = unsafe { VirtualProtect(addr as _, size as usize, win_prot(prot), &mut old) };
+        if ok == 0 { Err(MemError::HostFailure(last_error())) } else { Ok(()) }
+    }
+    #[cfg(target_os = "linux")]
+    crate::os::vm::protect(addr, size as usize, crate::os::vm::host_prot(prot)).map_err(MemError::HostFailure)
 }
 
 impl MemState {
@@ -669,6 +770,8 @@ mod tests {
 
     /// Cost of GetWriteWatch(RESET) by range size and dirty pages (run with
     /// `cargo test --release write_watch_cost -- --ignored --nocapture`).
+    /// Windows-only: Linux has no MEM_WRITE_WATCH (see `harvest_writes`).
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn write_watch_cost() {

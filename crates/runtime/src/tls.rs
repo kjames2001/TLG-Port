@@ -9,7 +9,17 @@ use std::alloc::{Layout, alloc_zeroed};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{TlsAlloc, TlsGetValue, TlsSetValue};
+
+#[cfg(target_os = "linux")]
+fn tls_get_value(slot: u32) -> u64 {
+    crate::os::linux::teb::get(slot)
+}
+#[cfg(target_os = "linux")]
+fn tls_set_value(slot: u32, v: u64) {
+    crate::os::linux::teb::set(slot, v)
+}
 
 pub const STATIC_TLS_SIZE: u64 = 0x8000;
 pub const TCB_SIZE: u64 = 0x100;
@@ -34,17 +44,32 @@ thread_local! {
 }
 
 pub fn init_slot() -> Result<u32, String> {
-    let s = unsafe { TlsAlloc() };
-    if s == u32::MAX || s >= 64 {
-        return Err(format!("TlsAlloc returned {s}; need a direct TEB slot (<64)"));
+    #[cfg(windows)]
+    {
+        let s = unsafe { TlsAlloc() };
+        if s == u32::MAX || s >= 64 {
+            return Err(format!("TlsAlloc returned {s}; need a direct TEB slot (<64)"));
+        }
+        SLOT.store(s, Ordering::SeqCst);
+        let r = unsafe { TlsAlloc() };
+        if r == u32::MAX || r >= 64 {
+            return Err(format!("TlsAlloc returned {r}; need a direct TEB slot (<64)"));
+        }
+        HLE_RET_SLOT.store(r, Ordering::SeqCst);
+        Ok(s)
     }
-    SLOT.store(s, Ordering::SeqCst);
-    let r = unsafe { TlsAlloc() };
-    if r == u32::MAX || r >= 64 {
-        return Err(format!("TlsAlloc returned {r}; need a direct TEB slot (<64)"));
+    #[cfg(target_os = "linux")]
+    {
+        // (os::linux::teb's fixed direct slots, both < 64 like on Windows.)
+        let s = crate::os::linux::teb::GUEST_TP_SLOT;
+        let r = crate::os::linux::teb::HLE_RET_SLOT;
+        if s >= 64 || r >= 64 {
+            return Err(format!("TEB slots {s}/{r}; need direct slots (<64)"));
+        }
+        SLOT.store(s, Ordering::SeqCst);
+        HLE_RET_SLOT.store(r, Ordering::SeqCst);
+        Ok(s)
     }
-    HLE_RET_SLOT.store(r, Ordering::SeqCst);
-    Ok(s)
 }
 
 /// TEB TLS slot receiving the guest return address of the HLE call in
@@ -53,7 +78,12 @@ pub static HLE_RET_SLOT: AtomicU32 = AtomicU32::new(0);
 
 /// Guest return address of the innermost HLE call on this thread.
 pub fn hle_return_addr() -> u64 {
-    unsafe { TlsGetValue(HLE_RET_SLOT.load(Ordering::Relaxed)) as u64 }
+    #[cfg(windows)]
+    {
+        unsafe { TlsGetValue(HLE_RET_SLOT.load(Ordering::Relaxed)) as u64 }
+    }
+    #[cfg(target_os = "linux")]
+    tls_get_value(HLE_RET_SLOT.load(Ordering::Relaxed))
 }
 
 pub fn slot() -> u32 {
@@ -100,15 +130,28 @@ pub fn module(index: u64) -> Option<TlsModule> {
 /// the TCB, so guest code reaching beyond the TCB faults at the instruction
 /// (instead of silently overwriting whatever the host heap put next to it).
 pub fn alloc_thread_area(thread_ptr: u64) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
-    THREADS_STARTED.store(true, Ordering::SeqCst);
     const PAGE: u64 = 0x1000;
     let used = (STATIC_TLS_SIZE + TCB_SIZE + PAGE - 1) & !(PAGE - 1);
-    let base = unsafe { VirtualAlloc(std::ptr::null(), (used + PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-    assert!(base != 0, "TLS area allocation failed");
-    let mut old = 0u32;
-    let guarded = unsafe { VirtualProtect((base + used) as *const _, PAGE as usize, PAGE_NOACCESS, &mut old) } != 0;
-    debug_assert!(guarded);
+    THREADS_STARTED.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    let base = {
+        let base = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(std::ptr::null(), (used + PAGE) as usize, windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT, windows_sys::Win32::System::Memory::PAGE_READWRITE) } as u64;
+        assert!(base != 0, "TLS area allocation failed");
+        let mut old = 0u32;
+        let guarded = unsafe { windows_sys::Win32::System::Memory::VirtualProtect((base + used) as *const _, PAGE as usize, windows_sys::Win32::System::Memory::PAGE_NOACCESS, &mut old) } != 0;
+        debug_assert!(guarded);
+        base
+    };
+    #[cfg(target_os = "linux")]
+    let base = {
+        // (Linux: host allocation, kernel-chosen address, PROT_NONE guard
+        // page; kept until process exit like the thread's TEB block.)
+        let base = crate::os::linux::vm::alloc((used + PAGE) as usize, crate::os::linux::vm::host_prot(3));
+        assert!(base != 0, "TLS area allocation failed");
+        let guarded = crate::os::linux::vm::protect(base + used, PAGE as usize, 0).is_ok();
+        debug_assert!(guarded);
+        base
+    };
     let tp = base + used - TCB_SIZE;
     for m in MODULES.read().iter() {
         if m.offset == 0 || m.init_size == 0 {
@@ -127,13 +170,21 @@ pub fn alloc_thread_area(thread_ptr: u64) -> u64 {
 }
 
 pub fn set_current_tp(tp: u64) {
+    #[cfg(windows)]
     unsafe {
         TlsSetValue(slot(), tp as *const _);
     }
+    #[cfg(target_os = "linux")]
+    tls_set_value(slot(), tp);
 }
 
 pub fn current_tp() -> u64 {
-    unsafe { TlsGetValue(slot()) as u64 }
+    #[cfg(windows)]
+    {
+        unsafe { TlsGetValue(slot()) as u64 }
+    }
+    #[cfg(target_os = "linux")]
+    tls_get_value(slot())
 }
 
 /// Address of a TLS variable: module `index`, `offset` inside its block.
