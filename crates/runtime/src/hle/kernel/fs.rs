@@ -10,7 +10,10 @@ use crate::hle::{Registry, cstr};
 use crate::{reg, sysv};
 use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
+#[cfg(windows)]
 use std::os::windows::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,6 +47,27 @@ pub fn unmount(prefix: &str) {
     MOUNTS.write().retain(|x| x.prefix != prefix);
 }
 
+/// Cursor-independent read at `offset` (`FileExt`): `seek_read` on Windows,
+/// `read_at` on Linux. Same semantics: `Ok(0)` at end of file.
+#[cfg(windows)]
+fn file_read_at(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    f.seek_read(buf, offset)
+}
+#[cfg(target_os = "linux")]
+fn file_read_at(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    f.read_at(buf, offset)
+}
+/// Cursor-independent write at `offset` (`FileExt`): `seek_write` on Windows,
+/// `write_at` on Linux.
+#[cfg(windows)]
+fn file_write_at(f: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    f.seek_write(buf, offset)
+}
+#[cfg(target_os = "linux")]
+fn file_write_at(f: &File, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+    f.write_at(buf, offset)
+}
+
 fn normalize(path: &str) -> Option<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for c in path.split('/') {
@@ -68,6 +92,64 @@ pub struct Resolved {
     pub writable: bool,
 }
 
+/// Guest path -> host candidates.
+#[cfg(target_os = "linux")]
+static RESOLVE_CI: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Case-insensitive resolution of `rel` under a layer root (Linux): PS4 game
+/// files are upper/lower mixed and the game asks with arbitrary case, while
+/// the on-disk case is fixed. Each component that does not exist is matched
+/// case-insensitively (`to_ascii_lowercase`) against the directory; a new
+/// file (no match, writable mount) keeps the requested name. Results are
+/// cached per requested (root + rel) path.
+#[cfg(target_os = "linux")]
+fn resolve_candidate(root: &Path, rel: &Path) -> PathBuf {
+    let req = root.join(rel);
+    if req.exists() {
+        return req;
+    }
+    let mut cache = RESOLVE_CI.lock();
+    if let Some(p) = cache.get(&req) {
+        return p.clone();
+    }
+    let mut cur = root.to_path_buf();
+    let mut out = root.to_path_buf();
+    for c in rel.components() {
+        let name = c.as_os_str();
+        let cand = cur.join(name);
+        if cand.exists() {
+            cur = cand;
+            out.push(name);
+        } else {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            let mut found: Option<std::ffi::OsString> = None;
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for e in rd.flatten() {
+                    let en = e.file_name();
+                    if en.to_string_lossy().to_ascii_lowercase() == lower {
+                        found = Some(en);
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some(en) => {
+                    cur = cur.join(&en);
+                    out.push(&en);
+                }
+                None => {
+                    cur = cand;
+                    out.push(name);
+                }
+            }
+        }
+    }
+    let resolved = out;
+    cache.insert(req, resolved.clone());
+    resolved
+}
+
 pub fn resolve(guest: &str) -> Option<Resolved> {
     let abs = if guest.starts_with('/') { guest.to_string() } else { format!("/app0/{guest}") };
     let comps = normalize(&abs)?;
@@ -76,7 +158,11 @@ pub fn resolve(guest: &str) -> Option<Resolved> {
         let pre = normalize(&m.prefix)?;
         if comps.len() >= pre.len() && comps[..pre.len()] == pre[..] {
             let rel: PathBuf = comps[pre.len()..].iter().collect();
-            return Some(Resolved { candidates: m.layers.iter().map(|l| l.join(&rel)).collect(), writable: m.writable });
+            #[cfg(windows)]
+            let candidates = m.layers.iter().map(|l| l.join(&rel)).collect();
+            #[cfg(target_os = "linux")]
+            let candidates = m.layers.iter().map(|l| resolve_candidate(l, &rel)).collect();
+            return Some(Resolved { candidates, writable: m.writable });
         }
     }
     None
@@ -238,7 +324,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             crate::gpu::os_access(buf.as_ptr() as u64, buf.len() as u64);
             let mut done = 0;
             while done < buf.len() {
-                match file.seek_read(&mut buf[done..], off + done as u64) {
+                match file_read_at(file, &mut buf[done..], off + done as u64) {
                     Ok(0) => break,
                     Ok(n) => done += n,
                     Err(e) => return Err(io_errno(&e)),
@@ -277,7 +363,7 @@ pub fn pwrite_fd(fd: i32, data: &[u8], off: Option<u64>) -> Result<usize, i32> {
             crate::gpu::os_access(data.as_ptr() as u64, data.len() as u64);
             let mut done = 0;
             while done < data.len() {
-                match file.seek_write(&data[done..], at + done as u64) {
+                match file_write_at(file, &data[done..], at + done as u64) {
                     Ok(n) => done += n,
                     Err(e) => return Err(io_errno(&e)),
                 }

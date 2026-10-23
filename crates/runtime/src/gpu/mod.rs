@@ -292,6 +292,7 @@ pub static FRAMES: AtomicU64 = AtomicU64::new(0);
 pub static GFX_CPU_100NS: AtomicU64 = AtomicU64::new(0);
 
 /// This thread's CPU time (user + kernel) in 100 ns units.
+#[cfg(windows)]
 fn thread_cpu_100ns() -> u64 {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
@@ -302,6 +303,20 @@ fn thread_cpu_100ns() -> u64 {
     }
     let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
     ft(k) + ft(u)
+}
+#[cfg(target_os = "linux")]
+fn thread_cpu_100ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_THREAD_CPUTIME_ID: this thread's user+kernel CPU time.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    let secs = ts.tv_sec.max(0) as u64;
+    let nsec = ts.tv_nsec.max(0) as u64;
+    (secs * 1_000_000_000 + nsec) / 100
 }
 /// CPU-write epochs (see `render::Renderer::new_epoch`): a sequence number
 /// bumped whenever the title may have written guest memory for the GPU, and

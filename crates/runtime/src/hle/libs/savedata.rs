@@ -450,18 +450,34 @@ sysv! {
         0
     }
     fn sceSaveDataGetSaveDataMemory(user: i32, buf: *mut u8, size: u64, offset: i64) -> i32 {
-        use std::os::windows::fs::FileExt;
         let f = match std::fs::File::open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
         let out = std::slice::from_raw_parts_mut(buf, size as usize);
         out.fill(0);
-        let _ = f.seek_read(out, offset as u64);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let _ = f.seek_read(out, offset as u64);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileExt;
+            let _ = f.read_at(out, offset as u64);
+        }
         0
     }
     fn sceSaveDataSetSaveDataMemory(user: i32, buf: *const u8, size: u64, offset: i64) -> i32 {
-        use std::os::windows::fs::FileExt;
         let f = match std::fs::OpenOptions::new().write(true).open(memory_file(user)) { Ok(f) => f, Err(_) => return ERR_NOT_FOUND };
         crate::gpu::os_access(buf as u64, size);
-        if f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64).is_err() { return ERR_INTERNAL; }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            if f.seek_write(std::slice::from_raw_parts(buf, size as usize), offset as u64).is_err() { return ERR_INTERNAL; }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileExt;
+            if f.write_at(std::slice::from_raw_parts(buf, size as usize), offset as u64).is_err() { return ERR_INTERNAL; }
+        }
         0
     }
     /// SceSaveDataMemorySetup2 {option u32, user i32, memorySize, iconMemorySize,

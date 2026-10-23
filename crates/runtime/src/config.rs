@@ -72,6 +72,7 @@ pub fn persist(key: &str, value: &str) {
     }
 }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -81,12 +82,29 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn user_error(title: &str, text: &str) {
     crate::error!("{title}: {text}");
     crate::log::try_flush();
-    if dialogs() {
-        let text = crate::log::redact(text).into_owned();
-        let (t, m) = (wide(title), wide(&text));
-        unsafe {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
-            MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+    let text = crate::log::redact(text).into_owned();
+    #[cfg(windows)]
+    {
+        if dialogs() {
+            let (t, m) = (wide(title), wide(&text));
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+                MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Always shown on stderr; with dialogs on, a zenity/kdialog message
+        // box too (whichever is on PATH; spawn failures are ignored).
+        eprintln!("ERROR: {title}: {text}");
+        if dialogs() {
+            let zenity = std::process::Command::new("zenity")
+                .args(["--error", "--title", title, "--text", &text])
+                .spawn();
+            if zenity.is_err() {
+                let _ = std::process::Command::new("kdialog").args(["--error", &text, "--title", title]).spawn();
+            }
         }
     }
 }

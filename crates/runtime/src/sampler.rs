@@ -21,11 +21,19 @@
 //! the run directory (rewritten every 10 s), which `tools/profile.py`
 //! symbolizes from the executable's DWARF with llvm-symbolizer.
 
+#[cfg(windows)]
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, ResumeThread, SuspendThread};
 
 const DEPTH: usize = 48;
@@ -33,6 +41,7 @@ const DEPTH: usize = 48;
 /// threads have at most 8 MiB).
 const STACK_SPAN: u64 = 8 << 20;
 
+#[cfg(windows)]
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
@@ -43,10 +52,22 @@ static SPIKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Samples kept for spike reports (~4 s at one per millisecond).
 const KEEP: usize = 4096;
 
-/// Whether the sampler runs (spike reports are worth requesting).
+/// Whether the sampler runs (spike reports are worth requesting). On Linux
+/// thread suspension + context capture is not available, so it is off.
+#[cfg(windows)]
 pub fn active() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("TLG_SAMPLE").is_some())
+}
+#[cfg(target_os = "linux")]
+pub fn active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("TLG_SAMPLE").is_some() {
+            crate::warn!("sampler (TLG_SAMPLE) is unavailable on Linux: thread suspension and x64 context capture are not supported");
+        }
+        false
+    })
 }
 
 /// Spike threshold for callers (TLG_SAMPLE_SPIKE_MS, default 25 ms).
@@ -69,7 +90,8 @@ pub fn spike(t0: std::time::Instant, t1: std::time::Instant, label: String) {
 }
 
 /// Called by threads when they name themselves: starts sampling the thread
-/// TLG_SAMPLE names.
+/// TLG_SAMPLE names (Windows only; on Linux the sampler is unavailable).
+#[cfg(windows)]
 pub fn register_current_thread(name: &str) {
     let Ok(want) = std::env::var("TLG_SAMPLE") else { return };
     if !want.split(',').any(|w| w.trim() == name) {
@@ -81,8 +103,14 @@ pub fn register_current_thread(name: &str) {
     let name = name.to_string();
     std::thread::Builder::new().name("sampler".into()).spawn(move || run(h as HANDLE, name)).ok();
 }
+#[cfg(target_os = "linux")]
+pub fn register_current_thread(name: &str) {
+    // (No sampler thread: see `active`.)
+    let _ = name;
+}
 
 /// [start, end) of tlg.exe in memory.
+#[cfg(windows)]
 fn module_range() -> (u64, u64) {
     unsafe {
         let base = GetModuleHandleW(std::ptr::null()) as u64;
@@ -92,6 +120,7 @@ fn module_range() -> (u64, u64) {
     }
 }
 
+#[cfg(windows)]
 fn run(h: HANDLE, name: String) {
     crate::info!("sampler: profiling thread '{name}'");
     let (lo, hi) = module_range();
@@ -260,11 +289,13 @@ fn run(h: HANDLE, name: String) {
 /// Writes `samples-<thread>.txt`: `# module <base> <size> <path>` lines for
 /// the modules the stacks touch, then `<count> <frame>...` per distinct
 /// stack (absolute addresses, leaf first; callers are return addresses).
+#[cfg(windows)]
 fn write_stacks(thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
     write_stacks_as("samples", thread, stacks);
 }
 
 /// `write_stacks` into `<prefix>-<thread>.txt`.
+#[cfg(windows)]
 fn write_stacks_as(prefix: &str, thread: &str, stacks: &HashMap<Vec<u64>, u64>) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
     let Some(dir) = crate::run_dir() else { return };
@@ -306,6 +337,7 @@ fn write_stacks_as(prefix: &str, thread: &str, stacks: &HashMap<Vec<u64>, u64>) 
 
 /// The functions sampled in [t0, t1]: self time, inclusive time (tlg
 /// functions only, the most frequent first) and calls out of tlg.
+#[cfg(windows)]
 fn report_spike(thread: &str, t0: std::time::Instant, t1: std::time::Instant, label: &str, recent: &std::collections::VecDeque<(std::time::Instant, Vec<u64>)>, (lo, hi): (u64, u64), cache: &mut HashMap<u64, String>) {
     let window: Vec<&Vec<u64>> = recent.iter().filter(|(t, _)| *t >= t0 && *t <= t1).map(|(_, f)| f).collect();
     let n = window.len();
@@ -351,6 +383,7 @@ fn report_spike(thread: &str, t0: std::time::Instant, t1: std::time::Instant, la
 }
 
 /// TLG_SAMPLE_FOCUS: per focused function, the callees its samples were in.
+#[cfg(windows)]
 fn report_focus(thread: &str, n: u64, edges: &HashMap<(u64, u64), u64>, cache: &mut HashMap<u64, String>) {
     let Ok(want) = std::env::var("TLG_SAMPLE_FOCUS") else { return };
     let mut by: HashMap<(String, String), u64> = HashMap::new();
@@ -371,6 +404,7 @@ fn report_focus(thread: &str, n: u64, edges: &HashMap<(u64, u64), u64>, cache: &
 }
 
 /// TLG_SAMPLE_LINES: per matching function, its samples by source line.
+#[cfg(windows)]
 fn report_lines(thread: &str, n: u64, at: &HashMap<u64, u64>, cache: &mut HashMap<u64, String>) {
     let Ok(want) = std::env::var("TLG_SAMPLE_LINES") else { return };
     for part in want.split([',', ';']).map(str::trim).filter(|p| !p.is_empty()) {
@@ -395,6 +429,7 @@ fn report_lines(thread: &str, n: u64, at: &HashMap<u64, u64>, cache: &mut HashMa
 }
 
 /// `file:line` of a code address in tlg (from tlg.pdb).
+#[cfg(windows)]
 fn source_line(addr: u64) -> Option<String> {
     unsafe {
         let mut l: IMAGEHLP_LINEW64 = std::mem::zeroed();
@@ -417,18 +452,38 @@ fn symbol(addr: u64, cache: &mut HashMap<u64, String>) -> String {
     if let Some(s) = cache.get(&addr) {
         return s.clone();
     }
-    const MAX: usize = 512;
-    let mut buf = vec![0u64; (std::mem::size_of::<SYMBOL_INFOW>() + MAX * 2).div_ceil(8)];
-    let info = buf.as_mut_ptr() as *mut SYMBOL_INFOW;
-    let name = unsafe {
-        (*info).SizeOfStruct = std::mem::size_of::<SYMBOL_INFOW>() as u32;
-        (*info).MaxNameLen = MAX as u32;
-        let mut disp = 0u64;
-        if SymFromAddrW(GetCurrentProcess(), addr, &mut disp, info) != 0 {
-            let len = ((*info).NameLen as usize).min(MAX);
-            String::from_utf16_lossy(std::slice::from_raw_parts((*info).Name.as_ptr(), len))
+    #[cfg(windows)]
+    let name = {
+        const MAX: usize = 512;
+        let mut buf = vec![0u64; (std::mem::size_of::<SYMBOL_INFOW>() + MAX * 2).div_ceil(8)];
+        let info = buf.as_mut_ptr() as *mut SYMBOL_INFOW;
+        unsafe {
+            (*info).SizeOfStruct = std::mem::size_of::<SYMBOL_INFOW>() as u32;
+            (*info).MaxNameLen = MAX as u32;
+            let mut disp = 0u64;
+            if SymFromAddrW(GetCurrentProcess(), addr, &mut disp, info) != 0 {
+                let len = ((*info).NameLen as usize).min(MAX);
+                String::from_utf16_lossy(std::slice::from_raw_parts((*info).Name.as_ptr(), len))
+            } else {
+                // Guest code: module+offset of the address itself.
+                crate::loader::describe_addr(addr)
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let name = {
+        // The host image is an executable, not a shared object: dladdr names
+        // other mapped objects (drivers, dlopen'd libs) and gives the symbol
+        // offset, so a frame in tlg itself still reads via describe_addr.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(addr as *const std::ffi::c_void, &mut info) } != 0
+            && !info.dli_fname.is_null()
+            && !info.dli_sname.is_null()
+        {
+            let sym = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_string_lossy().to_string();
+            let off = addr.saturating_sub(info.dli_saddr as u64);
+            format!("{sym}+{off:#x}")
         } else {
-            // Guest code: module+offset of the address itself.
             crate::loader::describe_addr(addr)
         }
     };
@@ -436,6 +491,7 @@ fn symbol(addr: u64, cache: &mut HashMap<u64, String>) -> String {
     name
 }
 
+#[cfg(windows)]
 fn report(thread: &str, n: u64, leaf: &HashMap<u64, u64>, incl: &HashMap<u64, u64>, outside: &HashMap<(u64, u64), u64>, cache: &mut HashMap<u64, String>) {
     if n == 0 {
         return;

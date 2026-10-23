@@ -7,11 +7,13 @@
 //! passive limit (whether the clock limits coincide with heat). Timing
 //! results are only comparable between runs with similar figures.
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue,
     PdhOpenQueryW,
 };
 
+#[cfg(windows)]
 struct Pdh {
     query: PDH_HQUERY,
     load: PDH_HCOUNTER,
@@ -23,6 +25,7 @@ struct Pdh {
     passive: PDH_HCOUNTER,
 }
 
+#[cfg(windows)]
 /// The values of all instances of counter `c`.
 fn instances(c: PDH_HCOUNTER) -> Vec<f64> {
     let (mut size, mut count) = (0u32, 0u32);
@@ -39,14 +42,18 @@ fn instances(c: PDH_HCOUNTER) -> Vec<f64> {
 }
 
 // PDH handles are used from the host thread only (under the lock).
+#[cfg(windows)]
 unsafe impl Send for Pdh {}
 
+#[cfg(windows)]
 static STATE: parking_lot::Mutex<Option<(Pdh, u64, std::time::Instant)>> = parking_lot::Mutex::new(None);
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn process_cpu_100ns() -> u64 {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -60,6 +67,7 @@ fn process_cpu_100ns() -> u64 {
 /// 3D engine utilization (percent) of the adapter where this process uses
 /// the most, (ours, other processes'); None without the counters. Instance
 /// names read `pid_<pid>_luid_<hi>_<lo>_phys_<n>_eng_<n>_engtype_3D`.
+#[cfg(windows)]
 fn gpu_3d(c: PDH_HCOUNTER) -> Option<(f64, f64)> {
     let (mut size, mut count) = (0u32, 0u32);
     unsafe { PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut()) };
@@ -98,6 +106,7 @@ fn gpu_3d(c: PDH_HCOUNTER) -> Option<(f64, f64)> {
 }
 
 /// Logs one environment line (the first call only primes the counters).
+#[cfg(windows)]
 pub fn report() {
     let mut g = STATE.lock();
     if g.is_none() {
@@ -139,4 +148,93 @@ pub fn report() {
     *last_cpu = cpu;
     *last_t = std::time::Instant::now();
     crate::info!("env: machine CPU load {load:.0}%, CPU performance {perf:.0}% of nominal, this process {ours:.0}% of {cores} logical CPUs{gpu}{thermal}");
+}
+
+/// Linux environment state: previous machine CPU total jiffies and process
+/// CPU jiffies (from /proc), the timestamp of the last sample, and whether
+/// this is the first report (CPU performance / GPU utilization note).
+#[cfg(target_os = "linux")]
+struct EnvState {
+    last_proc: u64,
+    last_self: u64,
+    last_time: std::time::Instant,
+    first: bool,
+}
+#[cfg(target_os = "linux")]
+static STATE_L: parking_lot::Mutex<Option<EnvState>> = parking_lot::Mutex::new(None);
+
+/// The machine's total CPU jiffies (user + all other fields of the first
+/// `cpu ` line of /proc/stat).
+#[cfg(target_os = "linux")]
+fn proc_stat_cpu() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = s.lines().find(|l| l.starts_with("cpu "))?;
+    let f: Vec<u64> = line.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+    Some(f.iter().sum())
+}
+/// This process's utime + stime, in clock ticks (/proc/self/stat fields 14/15).
+#[cfg(target_os = "linux")]
+fn self_cpu_ticks() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // Skip past the comm field (which may contain spaces/parens); the fields
+    // after it are space-separated, utime/stime at offsets 11/12.
+    let close = s.rfind(')')?;
+    let rest: Vec<u64> = s[close + 1..].split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    Some(rest.get(11).copied().unwrap_or(0) + rest.get(12).copied().unwrap_or(0))
+}
+/// The highest temperature (C) across /sys/class/thermal/thermal_zone*/temp.
+#[cfg(target_os = "linux")]
+fn thermal_max_c() -> Option<f64> {
+    let rd = std::fs::read_dir("/sys/class/thermal").ok()?;
+    let mut best: Option<f64> = None;
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with("thermal_zone") {
+            continue;
+        }
+        let t = std::fs::read_to_string(e.path().join("temp")).ok()?;
+        if let Ok(millideg) = t.trim().parse::<f64>() {
+            best = Some(best.map_or(millideg / 1000.0, |b| b.max(millideg / 1000.0)));
+        }
+    }
+    best
+}
+
+/// Logs one environment line (the first call only primes the counters).
+/// Machine CPU load (/proc/stat since the last report) and this process's
+/// share (/proc/self/stat utime+stime, /100 HZ); the highest thermal-zone
+/// temperature from /sys. CPU effective performance and GPU 3D utilization
+/// have no Linux analogue and are omitted (noted on the first line).
+#[cfg(target_os = "linux")]
+pub fn report() {
+    let mut g = STATE_L.lock();
+    if g.is_none() {
+        *g = Some(EnvState { last_proc: 0, last_self: 0, last_time: std::time::Instant::now(), first: true });
+        return;
+    }
+    let st = g.as_mut().unwrap();
+    let dt = st.last_time.elapsed().as_secs_f64().max(1e-3);
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+    // Machine load: total CPU jiffies / (cores * 100) over the interval.
+    let load = match proc_stat_cpu() {
+        Some(t) => {
+            let dj = t.saturating_sub(st.last_proc) as f64;
+            st.last_proc = t;
+            dj / (cores * 100.0) / dt * 100.0
+        }
+        None => f64::NAN,
+    };
+    // This process: (utime+stime) ticks / 100 HZ over the interval.
+    let ours = match self_cpu_ticks() {
+        Some(t) => {
+            let dj = t.saturating_sub(st.last_self) as f64 / 100.0;
+            st.last_self = t;
+            dj / dt / cores * 100.0
+        }
+        None => f64::NAN,
+    };
+    let thermal = thermal_max_c().map(|t| format!(", thermal zone {t:.0} C")).unwrap_or_default();
+    let note = if st.first { " (CPU effective performance and GPU 3D utilization: unavailable on Linux)" } else { "" };
+    crate::info!("env: machine CPU load {load:.0}%, this process {ours:.0}% of {cores} logical CPUs{thermal}{note}");
+    st.last_time = std::time::Instant::now();
+    st.first = false;
 }

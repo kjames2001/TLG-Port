@@ -1827,13 +1827,27 @@ fn push_completion(mut c: Completion) {
 /// `thread::sleep` of the old 100 us polls created and closed a timer: ~12%
 /// of the graphics CP in the cave).
 static LABEL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Events of the threads blocked in `wait_labels`.
+/// Events of the threads blocked in `wait_labels` (Windows).
+#[cfg(windows)]
 static LABEL_WAITERS: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+/// Linux: a condvar (plus its guard) so `wait_labels` sleeps until
+/// `labels_changed` bumps the generation or the timeout elapses.
+#[cfg(target_os = "linux")]
+static LABEL_WAIT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+#[cfg(target_os = "linux")]
+static LABEL_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
 pub fn labels_changed() {
     LABEL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    for &e in LABEL_WAITERS.lock().iter() {
-        unsafe { windows_sys::Win32::System::Threading::SetEvent(e as _) };
+    #[cfg(windows)]
+    {
+        for &e in LABEL_WAITERS.lock().iter() {
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(e as _) };
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        LABEL_CV.notify_all();
     }
 }
 
@@ -1845,53 +1859,63 @@ pub fn label_gen() -> u64 {
 /// Waits until the generation moves past `seen`, at most `timeout` (memory
 /// the title's CPU threads write is only seen by polling).
 pub fn wait_labels(seen: u64, timeout: std::time::Duration) {
-    use windows_sys::Win32::System::Threading::*;
     if crate::tune::get(crate::tune::CP_WAIT_NOTIFY) == 0 {
         std::thread::sleep(std::time::Duration::from_micros(100));
         return;
     }
-    thread_local! {
-        // (Auto-reset event, synchronization timer; kept for the thread's life.)
-        static HANDLES: (usize, usize) = unsafe {
-            let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-            let tm = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            (ev as usize, tm as usize)
-        };
-        // When the armed timer fires (None: not armed, or it fired).
-        static TIMER_DUE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
-    }
-    HANDLES.with(|&(ev, tm)| {
-        if ev == 0 || tm == 0 {
-            std::thread::sleep(timeout);
-            return;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::*;
+        thread_local! {
+            // (Auto-reset event, synchronization timer; kept for the thread's life.)
+            static HANDLES: (usize, usize) = unsafe {
+                let ev = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+                let tm = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                (ev as usize, tm as usize)
+            };
+            // When the armed timer fires (None: not armed, or it fired).
+            static TIMER_DUE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
         }
-        LABEL_WAITERS.lock().push(ev);
-        if label_gen() == seen {
-            // A timer still armed by an earlier wait that a label change
-            // ended fires within the poll interval anyway: kept rather than
-            // re-armed per wake-up (`tune wait_timer_keep`).
-            let now = std::time::Instant::now();
-            let keep = crate::tune::get(crate::tune::WAIT_TIMER_KEEP) != 0 && TIMER_DUE.get().is_some_and(|t| t > now);
-            unsafe {
-                if !keep {
-                    // (Relative due time in 100 ns units.)
-                    let due = -((timeout.as_nanos() / 100).max(1) as i64);
-                    SetWaitableTimer(tm as _, &due, 0, None, std::ptr::null(), 0);
-                    TIMER_DUE.set(Some(now + timeout));
-                }
-                let hs = [ev as _, tm as _];
-                if WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) == windows_sys::Win32::Foundation::WAIT_OBJECT_0 + 1 {
-                    TIMER_DUE.set(None);
+        HANDLES.with(|&(ev, tm)| {
+            if ev == 0 || tm == 0 {
+                std::thread::sleep(timeout);
+                return;
+            }
+            LABEL_WAITERS.lock().push(ev);
+            if label_gen() == seen {
+                // A timer still armed by an earlier wait that a label change
+                // ended fires within the poll interval anyway: kept rather than
+                // re-armed per wake-up (`tune wait_timer_keep`).
+                let now = std::time::Instant::now();
+                let keep = crate::tune::get(crate::tune::WAIT_TIMER_KEEP) != 0 && TIMER_DUE.get().is_some_and(|t| t > now);
+                unsafe {
+                    if !keep {
+                        // (Relative due time in 100 ns units.)
+                        let due = -((timeout.as_nanos() / 100).max(1) as i64);
+                        SetWaitableTimer(tm as _, &due, 0, None, std::ptr::null(), 0);
+                        TIMER_DUE.set(Some(now + timeout));
+                    }
+                    let hs = [ev as _, tm as _];
+                    if WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) == windows_sys::Win32::Foundation::WAIT_OBJECT_0 + 1 {
+                        TIMER_DUE.set(None);
+                    }
                 }
             }
-        }
-        let mut w = LABEL_WAITERS.lock();
-        if let Some(i) = w.iter().position(|&x| x == ev) {
-            w.swap_remove(i);
-        }
-        // (An event set after this returns makes the next wait return at
-        // once: one extra test.)
-    });
+            let mut w = LABEL_WAITERS.lock();
+            if let Some(i) = w.iter().position(|&x| x == ev) {
+                w.swap_remove(i);
+            }
+            // (An event set after this returns makes the next wait return at
+            // once: one extra test.)
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Wait on the condvar, re-checking the generation after every wake-up
+        // (including spurious ones), until it moves or the timeout elapses.
+        let mut guard = LABEL_WAIT.lock();
+        LABEL_CV.wait_while_for(&mut guard, |_g| label_gen() == seen, timeout);
+    }
 }
 
 /// The submitted batch whose graphics-interrupt actions may be performed

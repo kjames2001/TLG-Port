@@ -37,6 +37,7 @@ struct HeapTraceInfo {
 static HEAP_TRACE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
 
 /// Host time-zone offsets for a UTC time: (seconds west of UTC excluding DST, DST seconds).
+#[cfg(windows)]
 fn tz_offsets(utc: i64) -> (i64, i64) {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -45,6 +46,24 @@ fn tz_offsets(utc: i64) -> (i64, i64) {
     // 2 = TIME_ZONE_ID_DAYLIGHT for the current date; the title converts current times.
     let dst = if r == 2 { -(tz.DaylightBias as i64) * 60 } else { 0 };
     let _ = utc;
+    (west, dst)
+}
+/// On Linux `localtime_r` fills `tm_gmtoff` (seconds east, DST included) and
+/// `tm_isdst` (DST in effect). The full offset is folded into `west` (seconds
+/// west, east-negative) and `dst` stays 0, so `local = utc - west` converts
+/// the current time exactly like the Windows offset/Bias decomposition.
+#[cfg(target_os = "linux")]
+fn tz_offsets(utc: i64) -> (i64, i64) {
+    let _ = utc;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let t = libc::time_t::try_from(now).unwrap_or(0);
+    let mut tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    let west = -(tm.tm_gmtoff as i64);
+    let dst = 0;
     (west, dst)
 }
 
