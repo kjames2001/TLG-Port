@@ -5,6 +5,9 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let res = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../res");
     for f in ["app.rc", "app.manifest", "app.ico"] {
         println!("cargo:rerun-if-changed={}", res.join(f).display());

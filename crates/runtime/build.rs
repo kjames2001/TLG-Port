@@ -1,7 +1,10 @@
 fn main() {
     // Keep bottom-up allocations (heaps, stacks) in the low 4 GiB so the PS4 guest
     // address range (16 GiB .. 1 TiB) can be reserved at startup. Image ASLR stays on.
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if !windows {
+        // Linux: no PE linker flags, no resources (see PLAN.md, os/linux).
+    } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/HIGHENTROPYVA:NO");
     } else {
         println!("cargo:rustc-link-arg-bins=-Wl,--disable-high-entropy-va");
@@ -17,7 +20,9 @@ fn main() {
         }
     }
     build.include(&dir).opt_level(2).warnings(false).compile("atrac9");
-    embed_resources();
+    if windows {
+        embed_resources();
+    }
     // PGO training builds (`--cfg tlg_pgo_gen` beside `-Cprofile-generate`, tools/pgo.ps1).
     println!("cargo:rustc-check-cfg=cfg(tlg_pgo_gen)");
     // Symbol names for log lines (data/ps4-names.txt) where the checkout has
