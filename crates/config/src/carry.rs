@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The programs whose folder is a version of the port.
+#[cfg(windows)]
 const PROGRAMS: [&str; 2] = ["tlg-launcher.exe", "tlg.exe"];
+#[cfg(not(windows))]
+const PROGRAMS: [&str; 2] = ["tlg-launcher", "tlg"];
 
 /// What a profile holds: (file or folder, what it is, in the user folder
 /// rather than the cache folder).
@@ -121,7 +124,7 @@ pub fn carry_over(paths: &Paths, from: &Earlier) -> io::Result<(Paths, Vec<&'sta
     let mut paths = paths.clone();
     if from.portable && paths.layout == Layout::User {
         std::fs::write(paths.exe_dir.join(PORTABLE_MARKER), "")?;
-        paths = Paths::for_exe(&paths.exe_dir.join("tlg-launcher.exe"));
+        paths = Paths::for_exe(&paths.exe_dir.join(PROGRAMS[0]));
     }
     let mut copied = Vec::new();
     for (name, what, user) in ITEMS {
@@ -196,7 +199,7 @@ mod tests {
     fn portable_beside_carries_over() {
         let t = tmp("portable");
         let old = t.join("TLG-Port-0.6.0");
-        put(&old.join("tlg-launcher.exe"), "");
+        put(&old.join(PROGRAMS[0]), "");
         put(&old.join(PORTABLE_MARKER), "");
         put(&old.join("user").join("settings.txt"), "frame_cap = 60\n");
         put(&old.join("user").join("input.txt"), "walk = Alt\n");
@@ -205,10 +208,10 @@ mod tests {
         put(&old.join("user").join("game").join(BASE_DIR).join("eboot.bin"), "");
         put(&old.join("user").join("game").join(UPDATE_DIR).join("eboot.bin"), "");
         // (Another port's folder without a profile, and a stray folder.)
-        put(&t.join("other").join("tlg.exe"), "");
+        put(&t.join("other").join(PROGRAMS[1]), "");
         std::fs::create_dir_all(t.join("downloads")).unwrap();
         let new = t.join("TLG-Port-0.6.1");
-        put(&new.join("tlg-launcher.exe"), "");
+        put(&new.join(PROGRAMS[0]), "");
         let empty = installed(&t.join("appdata"), &new);
         assert!(is_empty(&empty));
         let e = find_earlier_in(&empty, &empty).expect("the portable 0.6.0");
@@ -238,7 +241,7 @@ mod tests {
     fn installed_and_used_profiles_stay() {
         let t = tmp("installed");
         let new = t.join("TLG-Port-0.6.1");
-        put(&new.join("tlg-launcher.exe"), "");
+        put(&new.join(PROGRAMS[0]), "");
         let inst = installed(&t.join("appdata"), &new);
         put(&inst.settings_file(), "volume = 50\n");
         assert!(!is_empty(&inst));
@@ -265,8 +268,8 @@ mod tests {
     fn game_folders_move_in() {
         let t = tmp("move");
         let (old, new) = (t.join("old"), t.join("new"));
-        put(&old.join("tlg.exe"), "");
-        put(&new.join("tlg-launcher.exe"), "");
+        put(&old.join(PROGRAMS[1]), "");
+        put(&new.join(PROGRAMS[0]), "");
         let game = old.join("games").join(BASE_DIR);
         put(&game.join("eboot.bin"), "x");
         assert_eq!(other_version(&game, &new), Some(canon(&old)));

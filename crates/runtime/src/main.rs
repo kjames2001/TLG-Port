@@ -162,6 +162,12 @@ fn app_dirs(cfg: &Config, s: &config::Settings) -> Vec<PathBuf> {
     update.into_iter().chain([base]).collect()
 }
 
+/// The launcher program, as the player knows it (error messages).
+#[cfg(windows)]
+const LAUNCHER_NAME: &str = "tlg-launcher.exe";
+#[cfg(target_os = "linux")]
+const LAUNCHER_NAME: &str = "tlg-launcher";
+
 /// Only one game process at a time (both would write the same saves).
 fn single_instance() -> bool {
     #[cfg(windows)]
@@ -765,7 +771,7 @@ fn main() {
         let dirs: Vec<String> = app_dirs.iter().map(|d| format!("  {}", d.display())).collect();
         startup_failure(
             "Game files not found",
-            &format!("No game files (eboot.bin) were found in:\n{}\n\nChoose the game folders in the launcher (tlg-launcher.exe).", dirs.join("\n")),
+            &format!("No game files (eboot.bin) were found in:\n{}\n\nChoose the game folders in the launcher ({LAUNCHER_NAME}).", dirs.join("\n")),
             1,
         );
     };
