@@ -976,7 +976,9 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
     let bmp = [0u8]; // all-zero bitmap: a blank (invisible) cursor
     let blank = unsafe { (x.XCreateBitmapFromData) (d, root, bmp.as_ptr() as *const i8, 1, 1) };
     let cursor = if blank != 0 {
-        unsafe { (x.XCreatePixmapCursor) (d, blank, blank, std::ptr::null_mut(), std::ptr::null_mut(), 0, 0) }
+        // (XCreatePixmapCursor reads both colours: they must not be null.)
+        let mut black: XColor = unsafe { std::mem::zeroed() };
+        unsafe { (x.XCreatePixmapCursor) (d, blank, blank, &mut black, &mut black, 0, 0) }
     } else {
         0
     };
