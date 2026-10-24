@@ -61,5 +61,5 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 ffmpeg-next = { version = "9.0.0", default-features = false, features = ["format", "codec", "software-scaling", "software-resampling"] }
 libc = "0.2"
-pipewire = "0.10.1"
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
 x11-dl = "2.21.0"
