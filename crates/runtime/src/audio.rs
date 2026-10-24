@@ -1,8 +1,10 @@
 //! Host audio output for the title's AudioOut ports.
 //!
 //! Each port queues its blocks (downmixed to stereo, port volume applied); a
-//! device thread mixes the ports and plays them through WASAPI (shared mode,
-//! 48 kHz float stereo; the system converts to the device format). An output
+//! device thread mixes the ports and plays them through the host output:
+//! WASAPI (Windows, shared mode, 48 kHz float stereo; the system converts to
+//! the device format) or PipeWire (Linux, an autoconnected 48 kHz F32LE
+//! stereo stream; the graph converts to the device format). An output
 //! call blocks while its port has `MAX_QUEUED` frames queued, so the title's
 //! mixer is paced by the audio device, as it is by the hardware.
 //!
@@ -249,9 +251,20 @@ fn device_thread() {
     crate::log::set_thread_name("audio-out");
     // (It waits on the device's event and mixes a buffer's worth per wake:
     // time-critical, so a busy CPU does not leave the device without data.)
+    #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // TIME_CRITICAL is best-effort as the lowest nice value (EPERM, non-root,
+        // is fine: host priorities are not critical on Linux, as in
+        // `thread::raise_priority`).
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -15) } != 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::debug!("setpriority(nice -15) failed ({}): the audio thread stays at default priority on Linux", crate::os::last_error()));
+        }
     }
     let mut failures = 0u32;
     loop {
@@ -268,6 +281,7 @@ fn device_thread() {
     }
 }
 
+#[cfg(windows)]
 unsafe fn run_device() -> windows::core::Result<()> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Media::Audio::*;
@@ -318,4 +332,131 @@ unsafe fn run_device() -> windows::core::Result<()> {
         std::ptr::copy_nonoverlapping(out.as_ptr(), p, out.len());
         render.ReleaseBuffer(n, 0)?;
     }
+}
+
+/// PipeWire output (Linux), beside the WASAPI backend on Windows.
+///
+/// An autoconnected stream to the default sink (48 kHz F32LE stereo,
+/// RT process thread); the graph converts to the device format, as the system
+/// does after the WASAPI call. `run_device` opens the stream and runs the
+/// main loop until it quits (stream error / device lost) or the process
+/// ends; `device_thread` then retries in 2 s, as on Windows.
+#[cfg(target_os = "linux")]
+mod pw {
+    use super::{CV, MIXER};
+    use pipewire::properties::properties;
+
+    /// Opens a PipeWire autoconnected output stream and runs its main loop.
+    /// Returns when the loop quits (stream error, device lost) or the
+    /// process ends; init failures (no daemon) return Err and the caller
+    /// paces in real time until the retry succeeds.
+    pub fn run_device() -> Result<(), pipewire::Error> {
+        use pipewire::stream::StreamState;
+
+        pipewire::init();
+        let main_loop = pipewire::main_loop::MainLoopRc::new(None)?;
+        let context = pipewire::context::ContextRc::new(&main_loop, None)?;
+        let core = context.connect_rc(None)?;
+
+        let stream = pipewire::stream::StreamBox::new(
+            &core,
+            "tlg",
+            properties! {
+                *pipewire::keys::MEDIA_TYPE => "Audio",
+                *pipewire::keys::MEDIA_CATEGORY => "Playback",
+                *pipewire::keys::MEDIA_ROLE => "Game",
+                *pipewire::keys::NODE_NAME => "tlg",
+                // 512 frames at 48 kHz: the graph buffers the stream to this.
+                *pipewire::keys::NODE_LATENCY => "512/48000",
+            },
+        )?;
+
+        // (The listener's user data is the main loop: the state callback is
+        // on the main-loop thread, where `quit` is valid, and it ends
+        // `main_loop.run` when the stream dies, as a device loss ends the
+        // WASAPI event loop.)
+        let _listener = stream
+            .add_local_listener_with_user_data(main_loop.clone())
+            .state_changed(|_stream, main_loop, _old, new| match new {
+                StreamState::Streaming => {
+                    crate::info!("audio: PipeWire output, 48 kHz F32LE stereo (autoconnected to the default sink), volume {}%", crate::config::settings().volume);
+                    MIXER.lock().playing = true;
+                    CV.notify_all();
+                }
+                StreamState::Error(e) => {
+                    crate::debug!("audio: PipeWire stream error: {e}");
+                    main_loop.quit();
+                }
+                _ => {}
+            })
+            .process(|stream, _main_loop| {
+                // (RT process callback: fill each dequeued buffer from the
+                // shared mix and queue it back.)
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let Some(data) = buffer.datas_mut().first_mut() else {
+                    crate::warn!("audio: the PipeWire sink delivered a buffer with no data; the audio is unavailable");
+                    return;
+                };
+                let Some(s) = data.data() else {
+                    // (MAP_BUFFERS maps the buffer; an unmapped one is rare
+                    // and not worth an extra fd path.)
+                    crate::debug!("audio: a PipeWire buffer is unmapped; it is dropped");
+                    return;
+                };
+                // `s` is the buffer's data in bytes; interleaved stereo f32
+                // is 8 bytes per frame.
+                let frames = s.len() / 8;
+                let out = unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<f32>(), frames * 2) };
+                super::mix(out);
+                let chunk = data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = 8; // interleaved stereo f32 frame
+                *chunk.size_mut() = (frames * 8) as u32;
+            })
+            .register()?;
+
+        // The format to negotiate (a 48 kHz F32LE stereo request; AUTOCONNECT
+        // lets the graph pick a sink and convert).
+        let mut audio = pipewire::spa::param::audio::AudioInfoRaw::new();
+        audio.set_format(pipewire::spa::param::audio::AudioFormat::F32LE);
+        audio.set_rate(super::RATE);
+        audio.set_channels(2);
+        let mut position = [0u32; pipewire::spa::param::audio::MAX_CHANNELS];
+        position[0] = pipewire::spa::sys::SPA_AUDIO_CHANNEL_FL;
+        position[1] = pipewire::spa::sys::SPA_AUDIO_CHANNEL_FR;
+        audio.set_position(position);
+        let values: Vec<u8> = pipewire::spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &pipewire::spa::pod::Value::Object(pipewire::spa::pod::Object {
+                type_: pipewire::spa::sys::SPA_TYPE_OBJECT_Format,
+                id: pipewire::spa::sys::SPA_PARAM_EnumFormat,
+                properties: audio.into(),
+            }),
+        )
+        .expect("the PipeWire format pod serializes")
+        .0
+        .into_inner();
+        let mut params = [pipewire::spa::pod::Pod::from_bytes(&values).expect("the PipeWire format pod parses")];
+
+        stream.connect(
+            pipewire::spa::utils::Direction::Output,
+            None,
+            pipewire::stream::StreamFlags::AUTOCONNECT
+                | pipewire::stream::StreamFlags::MAP_BUFFERS
+                | pipewire::stream::StreamFlags::RT_PROCESS,
+            &mut params,
+        )?;
+
+        // Runs until the loop is quit (stream error, device lost) or the
+        // process ends.
+        main_loop.run();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn run_device() -> Result<(), pipewire::Error> {
+    pw::run_device()
 }
