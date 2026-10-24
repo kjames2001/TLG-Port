@@ -902,8 +902,10 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
 
 /// The ui thread's X display (Linux): a cached dlopen'd Xlib handle.
 #[cfg(target_os = "linux")]
-fn Xlib_cached() -> Option<x11_dl::xlib::Xlib> {
-    x11_dl::xlib::Xlib::open().ok()
+fn Xlib_cached() -> Option<&'static x11_dl::xlib::Xlib> {
+    // (libX11 loaded once: `Xlib::open` resolves every symbol again.)
+    static X: std::sync::OnceLock<Option<x11_dl::xlib::Xlib>> = std::sync::OnceLock::new();
+    X.get_or_init(|| x11_dl::xlib::Xlib::open().ok()).as_ref()
 }
 
 /// The Linux ui thread: owns the X display connection, creates and maps the
@@ -911,11 +913,6 @@ fn Xlib_cached() -> Option<x11_dl::xlib::Xlib> {
 #[cfg(target_os = "linux")]
 fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>>) {
     use x11_dl::xinput2::XInput2;
-    use x11_dl::xinput2::XI_RawButtonPress;
-    use x11_dl::xinput2::XI_RawButtonRelease;
-    use x11_dl::xinput2::XI_RawButtonPressMask;
-    use x11_dl::xinput2::XI_RawButtonReleaseMask;
-    use x11_dl::xinput2::XI_RawKeyPressMask;
     use x11_dl::xinput2::XI_RawMotion;
     use x11_dl::xinput2::XI_RawMotionMask;
     use x11_dl::xinput2::XIEventMask;
@@ -931,10 +928,10 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
         crate::debug!("setpriority(nice -5) failed ({}): the ui thread runs at the default priority", crate::os::last_error());
     }
 
-    let x = match Xlib::open() {
-        Ok(x) => x,
-        Err(e) => {
-            let _ = tx.send(Err(format!("opening Xlib: {e}")));
+    let x = match Xlib_cached() {
+        Some(x) => x,
+        None => {
+            let _ = tx.send(Err("cannot load libX11".into()));
             return;
         }
     };
@@ -956,6 +953,13 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
     }
     unsafe {
         (x.XSetErrorHandler) (Some(x_err_handler));
+        // Auto-repeat as repeated presses without the release in between
+        // (WM_KEYDOWN repeats); handle_key_lx ignores a press of a held key.
+        let mut supported = 0;
+        (x.XkbSetDetectableAutoRepeat) (d, 1, &mut supported);
+        if supported == 0 {
+            crate::warn!("X server lacks detectable auto-repeat: held keys flicker");
+        }
     }
     let root = unsafe { (x.XDefaultRootWindow) (d) };
     let scr = unsafe { (x.XDefaultScreen) (d) };
@@ -1035,14 +1039,16 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
     match xi_first {
         Some(Some(b)) => {
             xi_base = b;
-            // One 32-bit word of event masks (XI_Raw* need the upper bits).
-            let mut mask = [0u8; 4];
-            mask.copy_from_slice(
-                &((XI_RawMotionMask | XI_RawButtonPressMask | XI_RawButtonReleaseMask | XI_RawKeyPressMask) as u32).to_ne_bytes(),
-            );
-            let mut em = XIEventMask { deviceid: 0, mask_len: 1, mask: mask.as_mut_ptr() };
+            // Raw motion only (buttons and the wheel come as core events of
+            // the grabbed window). `mask_len` counts bytes: XI_RawMotion is
+            // bit 17, in the third. Raw events are delivered to the root
+            // window only, and from the master pointer (slaves would repeat
+            // every event).
+            let mut mask = (XI_RawMotionMask as u32).to_le_bytes();
+            let mut em = XIEventMask { deviceid: x11_dl::xinput2::XIAllMasterDevices, mask_len: mask.len() as i32, mask: mask.as_mut_ptr() };
             if let Some(xi2h) = &xi2 {
-                let r = unsafe { (xi2h.XISelectEvents) (d, w, &mut em, 1) };
+                let root = unsafe { (x.XDefaultRootWindow) (d) };
+                let r = unsafe { (xi2h.XISelectEvents) (d, root, &mut em, 1) };
                 if r != 0 {
                     crate::warn!("XInput2: XISelectEvents failed ({r}): relative mouse motion is disabled");
                 }
@@ -1178,11 +1184,25 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
                 let b = unsafe { ev.button };
                 let down = unsafe { ev.type_ } == ButtonPress;
                 let button = b.button as u32;
+                // X buttons: 1 left, 2 middle, 3 right, 4/5 wheel up/down,
+                // 6/7 horizontal wheel, 8/9 back/forward. MOUSE_BUTTONS uses
+                // the Windows order (left, right, middle, X1, X2) and the
+                // wheel counts +1 per notch away from the user, like
+                // WHEEL_DELTA.
+                let win_bit = match button {
+                    1 => Some(0),
+                    3 => Some(1),
+                    2 => Some(2),
+                    8 => Some(3),
+                    9 => Some(4),
+                    _ => None,
+                };
                 if button == 4 || button == 5 {
-                    // Wheel: one notch per detent.
-                    WHEEL.fetch_add(if button == 5 { 1 } else { -1 }, Ordering::Relaxed);
-                } else if (1..=5).contains(&button) {
-                    let bit = 1u32 << (button - 1);
+                    if down {
+                        WHEEL.fetch_add(if button == 4 { 1 } else { -1 }, Ordering::Relaxed);
+                    }
+                } else if let Some(b) = win_bit {
+                    let bit = 1u32 << b;
                     if down {
                         MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
                     } else {
@@ -1240,32 +1260,27 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
                         match raw.evtype {
                             XI_RawMotion => {
                                 if CAPTURED.load(Ordering::Relaxed) {
-                                    let v = raw.valuators.values;
-                                    let dx = unsafe { v.read() } as i64;
-                                    let dy = unsafe { v.add(1).read() } as i64;
+                                    // `raw_values` holds one unaccelerated
+                                    // value per bit set in the mask, in bit
+                                    // order: axis 0 = x, axis 1 = y.
+                                    let vm = raw.valuators.mask;
+                                    let has = |i: usize| (i as i32) < raw.valuators.mask_len * 8 && unsafe { *vm.add(i / 8) } & (1 << (i % 8)) != 0;
+                                    let mut v = raw.raw_values;
+                                    let (mut dx, mut dy) = (0i64, 0i64);
+                                    if has(0) {
+                                        dx = unsafe { v.read() } as i64;
+                                        v = unsafe { v.add(1) };
+                                    }
+                                    if has(1) {
+                                        dy = unsafe { v.read() } as i64;
+                                    }
                                     // (Into the game camera at once -
                                     // `input::mouse_motion` - or kept for
                                     // the pad read.)
-                                    if !crate::input::mouse_motion(dx, dy) {
+                                    if (dx, dy) != (0, 0) && !crate::input::mouse_motion(dx, dy) {
                                         MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
                                         MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
                                     }
-                                }
-                            }
-                            XI_RawButtonPress => {
-                                let b = raw.detail as u32;
-                                if b == 4 {
-                                    WHEEL.fetch_add(-1, Ordering::Relaxed);
-                                } else if b == 5 {
-                                    WHEEL.fetch_add(1, Ordering::Relaxed);
-                                } else if (1..=5).contains(&b) {
-                                    MOUSE_BUTTONS.fetch_or(1u32 << (b - 1), Ordering::Relaxed);
-                                }
-                            }
-                            XI_RawButtonRelease => {
-                                let b = raw.detail as u32;
-                                if (1..=5).contains(&b) {
-                                    MOUSE_BUTTONS.fetch_and(!(1u32 << (b - 1)), Ordering::Relaxed);
                                 }
                             }
                             _ => {}
@@ -1313,11 +1328,8 @@ unsafe extern "C" fn x_err_handler(_d: *mut x11_dl::xlib::Display, _e: *mut x11_
 #[cfg(target_os = "linux")]
 fn handle_key_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, k: x11_dl::xlib::XKeyEvent, down: bool) {
     use x11_dl::xlib::*;
-    let x = match Xlib::open() {
-        Ok(x) => x,
-        Err(_) => return,
-    };
-    let ks = unsafe { (x.XKeycodeToKeysym) (d, k.keycode as u8, 0) };
+    let Some(x) = Xlib_cached() else { return };
+    let ks = unsafe { (x.XkbKeycodeToKeysym) (d, k.keycode as u8, 0, 0) };
     let Some(vk) = crate::os::linux::keymap::vk_from_keysym(ks as u64) else {
         // (A keysym with no Windows key (dead keys, multi_key...): not game
         // input on this layout.)
@@ -1368,10 +1380,7 @@ fn handle_key_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, k: x11_
 #[cfg(target_os = "linux")]
 fn net_wm_state(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, full: bool) {
     use x11_dl::xlib::*;
-    let x = match Xlib::open() {
-        Ok(x) => x,
-        Err(_) => return,
-    };
+    let Some(x) = Xlib_cached() else { return };
     let root = unsafe { (x.XDefaultRootWindow) (d) };
     let net_wm_state = unsafe { (x.XInternAtom) (d, c"_NET_WM_STATE".as_ptr(), 0) };
     let state = unsafe { (x.XInternAtom) (d, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0) };
@@ -1394,20 +1403,28 @@ fn capture_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window) {
     if CAPTURED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let x = Xlib::open().expect("xlib");
+    let Some(x) = Xlib_cached() else {
+        CAPTURED.store(false, Ordering::SeqCst);
+        return;
+    };
     unsafe {
-        (x.XGrabPointer) (
-            d,
-            w,
-            1,
-            (SubstructureRedirectMask | SubstructureNotifyMask | FocusChangeMask | KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask) as u32,
-            GrabModeAsync,
-            GrabModeAsync,
-            w,
-            CursorShape as _,
-            CurrentTime,
-        );
-        (x.XGrabKeyboard) (d, w, 1, GrabModeAsync, GrabModeAsync, CurrentTime);
+        // An invisible cursor while captured (Windows hides it with
+        // ShowCursor and clips it to the window; here the grab confines it).
+        let blank = [0u8; 8];
+        let pix = (x.XCreateBitmapFromData)(d, w, blank.as_ptr() as *const _, 8, 8);
+        let mut black: XColor = std::mem::zeroed();
+        let cursor = (x.XCreatePixmapCursor)(d, pix, pix, &mut black, &mut black, 0, 0);
+        (x.XFreePixmap)(d, pix);
+        // (Pointer events only: XGrabPointer rejects other masks. The
+        // keyboard is not grabbed - Windows does not either - so keys reach
+        // the window through the normal focus.)
+        let r = (x.XGrabPointer)(d, w, 1, (ButtonPressMask | ButtonReleaseMask | PointerMotionMask) as u32, GrabModeAsync, GrabModeAsync, w, cursor, CurrentTime);
+        (x.XFreeCursor)(d, cursor);
+        if r != GrabSuccess {
+            crate::warn!("mouse capture: XGrabPointer failed ({r})");
+            CAPTURED.store(false, Ordering::SeqCst);
+            return;
+        }
     }
     MOUSE_DX.store(0, Ordering::Relaxed);
     MOUSE_DY.store(0, Ordering::Relaxed);
@@ -1420,7 +1437,7 @@ fn release_lx(d: *mut x11_dl::xlib::Display) {
     if !CAPTURED.swap(false, Ordering::SeqCst) {
         return;
     }
-    let x = Xlib::open().expect("xlib");
+    let Some(x) = Xlib_cached() else { return };
     unsafe {
         (x.XUngrabPointer) (d, CurrentTime);
         (x.XUngrabKeyboard) (d, CurrentTime);
@@ -1435,7 +1452,7 @@ fn release_lx(d: *mut x11_dl::xlib::Display) {
 fn apply_mode_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, mode: DisplayMode) {
     use x11_dl::xlib::*;
     let was = DISPLAY.lock().mode;
-    let x = Xlib::open().expect("xlib");
+    let Some(x) = Xlib_cached() else { return };
     unsafe {
         if was == DisplayMode::Windowed && mode != DisplayMode::Windowed {
             let mut wa = std::mem::zeroed::<XWindowAttributes>();

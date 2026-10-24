@@ -245,47 +245,30 @@ fn shadow_insert(start: u64, end: u64, prot: i32) {
     shadow_insert_unlocked(&mut m, start, end, prot);
 }
 
-/// The map update of `shadow_insert`, on an already-held write lock.
+/// The map update of `shadow_insert`, on an already-held write lock: sets
+/// [start, end) to `prot`, trimming overlapped entries and joining touching
+/// or overlapping neighbours of the same protection.
 fn shadow_insert_unlocked(m: &mut BTreeMap<u64, (u64, i32)>, start: u64, end: u64, prot: i32) {
-    let keys: Vec<u64> = m
-        .range(..end)
-        .filter(|&(_, &(e, _))| e > start)
-        .map(|(&k, _)| k)
-        .collect();
-    let mut keep_before: Option<(u64, i32)> = None; // (key, prot)
-    let mut keep_after: Option<(u64, u64, i32)> = None; // (start=end, end, prot)
+    // Entries that overlap or touch [start, end].
+    let keys: Vec<u64> = m.range(..=end).filter(|&(_, &(e, _))| e >= start).map(|(&k, _)| k).collect();
+    let (mut lo, mut hi) = (start, end);
     for k in keys {
         let (e, p) = m.remove(&k).unwrap();
+        if p == prot {
+            // Same protection: absorbed (touching or overlapping).
+            lo = lo.min(k);
+            hi = hi.max(e);
+            continue;
+        }
+        // Different protection: keep the parts outside [start, end).
         if k < start {
-            keep_before = Some((k, p));
+            m.insert(k, (e.min(start), p));
         }
         if e > end {
-            keep_after = Some((end, e, p));
+            m.insert(end.max(k), (e, p));
         }
     }
-    // (Merge with a touching, equal-protection neighbour on each side.)
-    let lo = keep_before
-        .as_ref()
-        .filter(|(_, p)| *p == prot)
-        .map(|(k, _)| *k)
-        .unwrap_or(start);
-    let hi = keep_after
-        .as_ref()
-        .filter(|(_, _, p)| *p == prot)
-        .map(|(_, e, _)| *e)
-        .unwrap_or(end);
     m.insert(lo, (hi, prot));
-    // (Neighbours of a different protection stay, as their outside part.)
-    if let Some((k, p)) = keep_before {
-        if p != prot {
-            m.insert(k, (start, p));
-        }
-    }
-    if let Some((s, e, p)) = keep_after {
-        if p != prot {
-            m.insert(s, (e, p));
-        }
-    }
 }
 
 /// Drops the shadow entries under [start, end) (a release), keeping the parts
@@ -317,20 +300,23 @@ mod tests {
 
     #[test]
     fn shadow_merge_and_erase() {
-        // (Also gives `alloc` a pass; the range is released again.)
-        let base = alloc(64 << 20, host_prot(3));
+        // A PROT_NONE region stands in for the reserved guest range: commits
+        // only work inside a reservation (mprotect of unmapped memory fails).
+        let base = alloc(0x10000, 0);
         assert_ne!(base, 0);
-        let _ = free(base, 64 << 20);
-        commit(0x1_0000_0000, 0x1000, 3);
-        assert_eq!(query(0x1_0000_0000), Some((0x1_0000_0000, 0x1_0001_0000, 3)));
-        commit(0x1_0001_0000, 0x1000, 3);
+        assert!(commit(base, 0x1000, 3));
+        assert_eq!(query(base), Some((base, base + 0x1000, 3)));
+        assert!(commit(base + 0x1000, 0x1000, 3));
         // (Adjacent equal-protection ranges join.)
-        assert_eq!(query(0x1_0001_0000), Some((0x1_0000_0000, 0x1_0002_0000, 3)));
-        protect(0x1_0000_0000, 0x1000, 0).unwrap();
-        assert_eq!(query(0x1_0000_0000), Some((0x1_0000_0000, 0x1_0001_0000, 0)));
-        assert_eq!(query(0x1_0001_0000), Some((0x1_0001_0000, 0x1_0002_0000, 3)));
-        free(0x1_0000_0000, 0x2000);
-        assert_eq!(query(0x1_0001_0000), None);
+        assert_eq!(query(base + 0x1000), Some((base, base + 0x2000, 3)));
+        // (PROT_NONE counts as not committed, as MEM_RESERVE does for VirtualQuery.)
+        protect(base, 0x1000, 0).unwrap();
+        assert_eq!(query(base), None);
+        assert_eq!(query(base + 0x1000), Some((base + 0x1000, base + 0x2000, 3)));
+        decommit(base + 0x1000, 0x1000);
+        assert_eq!(query(base + 0x1000), None);
+        free(base, 0x10000);
+        assert_eq!(query(base), None);
     }
 
     #[test]

@@ -1847,6 +1847,9 @@ pub fn labels_changed() {
     }
     #[cfg(target_os = "linux")]
     {
+        // (Taken so a waiter between its generation test and its sleep
+        // cannot miss this notification.)
+        drop(LABEL_WAIT.lock());
         LABEL_CV.notify_all();
     }
 }
