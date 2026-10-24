@@ -316,30 +316,32 @@ mod native {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut out = child.stdout.take();
+        let out = child.stdout.take();
         *CHILD.lock() = Some(child);
-        // Wait on the registered child: `close` may kill it from another
-        // thread in the meantime, which the wait returns as a failure.
-        let ok = CHILD
-            .lock()
-            .as_mut()
-            .and_then(|c| c.wait().ok())
-            .map(|s| s.success())
-            .unwrap_or(false);
-        let text = ok.then(|| {
-            let mut s = String::new();
-            match out.as_mut() {
-                Some(mut o) => {
-                    if o.read_to_string(&mut s).is_err() {
-                        return None;
-                    }
+        // (The answer is one line: read it to EOF first, which comes when the
+        // tool exits or `close` kills it.)
+        let mut text = String::new();
+        let read_ok = out.map(|mut o| o.read_to_string(&mut text).is_ok()).unwrap_or(false);
+        // Reap it, holding the lock only per poll: `close` takes the child
+        // out of CHILD to kill it from another thread.
+        let ok = loop {
+            let mut g = CHILD.lock();
+            let Some(c) = g.as_mut() else { break false }; // killed by `close`
+            match c.try_wait() {
+                Ok(Some(st)) => {
+                    *g = None;
+                    break st.success();
                 }
-                None => {}
+                Ok(None) => {}
+                Err(_) => {
+                    *g = None;
+                    break false;
+                }
             }
-            Some(s)
-        })
-        .flatten();
-        *CHILD.lock() = None;
+            drop(g);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let text = (ok && read_ok).then_some(text);
         Ok(text.map(|t| t.trim_end_matches('\n').chars().take(max_len as usize).collect()))
     }
 
@@ -384,14 +386,15 @@ mod native {
         }
     }
 
+    /// Ends a running dialog, as PostMessage(WM_CLOSE) does on Windows: the
+    /// prompt thread then reports a cancel through `native_done`. (Callers
+    /// hold DIALOG, so this must not call `native_done` itself.)
     pub fn close(_hwnd: isize) {
-        // Kills the dialog child if it is still running, as PostMessage
-        // WM_CLOSE ends the Windows message loop.
-        if let Some(mut child) = CHILD.lock().take() {
+        let child = CHILD.lock().take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
-        super::native_done(None);
     }
 }
 
