@@ -395,6 +395,7 @@ mod pw {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
+                let buffer_requested = buffer.requested();
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     crate::warn!("audio: the PipeWire sink delivered a buffer with no data; the audio is unavailable");
                     return;
@@ -407,7 +408,12 @@ mod pw {
                 };
                 // `s` is the buffer's data in bytes; interleaved stereo f32
                 // is 8 bytes per frame.
-                let frames = s.len() / 8;
+                // (Fill only what the graph asks for this cycle - `requested`,
+                // 0 on old servers - not the whole buffer: a full buffer per
+                // quantum would add its whole length of latency.)
+                let cap = s.len() / 8;
+                let want = buffer_requested as usize;
+                let frames = if want == 0 { cap } else { want.min(cap) };
                 let out = unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<f32>(), frames * 2) };
                 super::mix(out);
                 let chunk = data.chunk_mut();

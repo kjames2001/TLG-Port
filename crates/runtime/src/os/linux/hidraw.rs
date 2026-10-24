@@ -15,7 +15,7 @@
 //! with a hint about the udev rule:
 //! `/etc/udev/rules.d/70-tlg-ds.rules` with
 //! `KERNEL=="hidraw*", ATTRS{idVendor}=="054c", MODE="0666"`.
-//! `held()`/`release_sony` tell evdev which pad this module owns so
+//! `held()` tells evdev which pad this module owns so
 //! padhid keeps its priority.
 
 use super::last_error;
@@ -27,28 +27,21 @@ const BUS_USB: u16 = 3;
 
 /// The `struct hid_raw_info` from `HIDIOCGRAWINFO` (readable via the kernel
 /// ioctl; the size is what `sizeof` reports on a 64-bit host).
+/// `struct hidraw_devinfo`: bustype (u32), vendor, product (s16 each).
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct HidRawInfo {
-    bustype: u16,
+    bustype: u32,
     vend: u16,
     prod: u16,
-    #[allow(non_snake_case)]
-    in_len: u16,
-    #[allow(non_snake_case)]
-    out_len: u16,
-    #[allow(non_snake_case)]
-    feature_len: u16,
 }
+const _: () = assert!(std::mem::size_of::<HidRawInfo>() == 8);
 
-const HID_IOC_DIR_READ: u32 = 2;
-const HID_IOC_TYPE: u32 = b'H' as u32;
-/// HIDIOCGRAWINFO (IOR, 'H', 3, struct hid_raw_info).
+/// HIDIOCGRAWINFO = _IOR('H', 0x03, struct hidraw_devinfo).
 fn hidcgrawinfo() -> u64 {
-((HID_IOC_DIR_READ << 30) | ((std::mem::size_of::<HidRawInfo>() as u32) << 16) | (HID_IOC_TYPE << 8) | 3) as u64
+    (2u64 << 30) | ((std::mem::size_of::<HidRawInfo>() as u64) << 16) | ((b'H' as u64) << 8) | 0x03
 }
 
-/// The host device: an open (blocking) fd, the model and report shape.
 pub struct Device {
     pub path: PathBuf,
     pub fd: i32,
@@ -63,6 +56,11 @@ impl Drop for Device {
         unsafe {
             libc::close(self.fd);
         }
+        // (Disconnected: evdev may take Sony pads again.)
+        let mut h = HELD.lock();
+        if h.as_deref() == Some(self.path.as_path()) {
+            *h = None;
+        }
     }
 }
 
@@ -71,17 +69,6 @@ static HELD: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn held() -> Option<PathBuf> {
     HELD.lock().clone()
-}
-
-/// Clears `HELD` when the evdev thread takes over a pad (should not happen
-/// while hidraw owns it, but the reader threads race on scans).
-pub fn release_sony(path: &Path, vid: u16) {
-    if vid != 0x054c {
-        return;
-    }
-    if HELD.lock().as_deref() == Some(path) {
-        *HELD.lock() = None;
-    }
 }
 
 /// Opens the first present Sony controller (USB or Bluetooth).
@@ -135,8 +122,9 @@ pub unsafe fn open_first() -> Option<Device> {
                 fd,
                 model,
                 pid: info.prod,
-                usb: info.bustype == BUS_USB,
-                report_len: (info.in_len as usize).max(80),
+                usb: info.bustype == BUS_USB as u32,
+                // (The largest DualSense report over Bluetooth is 78 bytes.)
+                report_len: 128,
             };
             return Some(dev);
         }
