@@ -197,6 +197,9 @@ pub struct Decoder {
     audio_pkts: VecDeque<Packet>,
     video_tb: Rational,
     audio_tb: Rational,
+    /// Container stream indices of the selected streams (packet routing).
+    video_index: Option<usize>,
+    audio_index: Option<usize>,
     /// Decoded video geometry.
     pub video_info: VideoInfo,
     video_scaler: Option<scaling::Context>,
@@ -217,41 +220,29 @@ fn ms(tb: Rational, ts: i64) -> u64 {
     (((ts.max(0) as i128) * (tb.0 as i128) * 1000) / (tb.1 as i128)) as u64
 }
 
-/// Copies two video planes into a contiguous `w`-pitch buffer of `h * 3 / 2`
-/// bytes (luma rows then interleaved chroma rows), the same layout `mf.rs`
-/// produces.
-fn pack_planes(luma: &[u8], chroma: &[u8], w: usize, h: usize) -> Vec<u8> {
+/// Copies an NV12 frame (luma plane, interleaved chroma plane, each with its
+/// own line stride) into a contiguous `w`-pitch buffer of `h * 3 / 2` bytes:
+/// `h` luma rows then `h / 2` chroma rows, the layout `mf.rs` produces.
+fn pack_nv12_planes(f: &frame::Video, w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 3 / 2];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    let luma_stride = luma.len().div_ceil(h).min(w).max(1);
-    for y in 0..h {
-        let s = y * luma_stride;
-        if s + w <= luma.len() {
-            out[y * w..(y + 1) * w].copy_from_slice(&luma[s..s + w]);
-        }
-    }
-    let ch = h / 2;
-    if ch > 0 {
-        let c_stride = chroma.len().div_ceil(ch).min(w).max(1);
-        for y in 0..ch {
-            let s = (h + y) * c_stride;
-            if s + w <= chroma.len() {
-                out[(h + y) * w..(h + y + 1) * w].copy_from_slice(&chroma[s..s + w]);
+    for (plane, rows, dst0) in [(0usize, h, 0usize), (1, h / 2, w * h)] {
+        let src = f.data(plane);
+        let stride = f.stride(plane);
+        for y in 0..rows {
+            let s = y * stride;
+            if s + w <= src.len() {
+                out[dst0 + y * w..dst0 + (y + 1) * w].copy_from_slice(&src[s..s + w]);
             }
         }
     }
     out
 }
 
-/// Rebuilds `frame` as `w`-pitch NV12, scaling through `scaler` when the frame
-/// is not already NV12.
+/// Rebuilds `frame` as `w`-pitch NV12, converting through `scaler` when the
+/// decoder's format is not NV12.
 fn pack_nv12(frame: &frame::Video, w: u32, h: u32, scaler: Option<&mut scaling::Context>) -> Vec<u8> {
     if frame.format() == ff_format::Pixel::NV12 {
-        let luma = frame.data(0).to_vec();
-        let chroma = frame.data(1).to_vec();
-        return pack_planes(&luma, &chroma, w as usize, h as usize);
+        return pack_nv12_planes(frame, w as usize, h as usize);
     }
     let Some(s) = scaler else {
         crate::warn!("avplayer: the video frame is not NV12 and no scaler is available; it is zero-filled");
@@ -262,9 +253,7 @@ fn pack_nv12(frame: &frame::Video, w: u32, h: u32, scaler: Option<&mut scaling::
         crate::warn!("avplayer: could not scale the video frame to NV12 ({e}); it is zero-filled");
         return vec![0u8; (w as usize) * (h as usize) * 3 / 2];
     }
-    let luma = scaled.data(0).to_vec();
-    let chroma = scaled.data(1).to_vec();
-    pack_planes(&luma, &chroma, w as usize, h as usize)
+    pack_nv12_planes(&scaled, w as usize, h as usize)
 }
 
 impl Decoder {
@@ -312,6 +301,8 @@ impl Decoder {
             audio_pkts: VecDeque::new(),
             video_tb: Rational::new(1, 1),
             audio_tb: Rational::new(1, 1),
+            video_index: None,
+            audio_index: None,
             video_info: VideoInfo::default(),
             video_scaler: None,
             video_src_w: 0,
@@ -351,6 +342,7 @@ impl Decoder {
             d.video_src_w = fw;
             d.video_src_h = fh;
             d.video_tb = spec.tb;
+            d.video_index = Some(spec.desc.mf_index as usize);
             if dec.format() != ff_format::Pixel::NV12 {
                 d.video_scaler = Some(
                     scaling::Context::get(
@@ -404,6 +396,7 @@ impl Decoder {
             )
             .map_err(|e| format!("audio resampler: {e}"))?;
             d.audio_tb = spec.tb;
+            d.audio_index = Some(spec.desc.mf_index as usize);
             d.audio_layout = layout;
             d.audio_swr = Some(swr);
             d.audio_dec = Some(dec);
@@ -430,6 +423,7 @@ impl Decoder {
         let scaler = self.video_scaler.as_mut();
         let (w, h) = (self.video_src_w, self.video_src_h);
         let tb = self.video_tb;
+        let (vi, ai) = (self.video_index, self.audio_index);
 
         let mut result = None;
         loop {
@@ -458,16 +452,14 @@ impl Decoder {
             while !found && !demux_done {
                 let mut p = Packet::empty();
                 match p.read(input) {
-                    Ok(()) => match p.stream() {
-                        0 => {
+                    Ok(()) => {
+                        if Some(p.stream()) == vi {
                             vpkt.push_back(p);
                             found = true;
-                        }
-                        1 => {
+                        } else if Some(p.stream()) == ai {
                             apkt.push_back(p);
                         }
-                        _ => {}
-                    },
+                    }
                     Err(_) => demux_done = true,
                 }
             }
@@ -500,6 +492,8 @@ impl Decoder {
         let vpkt = &mut self.video_pkts;
         let tb = self.audio_tb;
         let swr = self.audio_swr.as_mut().ok_or_else(|| "no audio resampler".to_string())?;
+        let (vi, ai) = (self.video_index, self.audio_index);
+        let channels = self.audio_layout.channels().max(1) as usize;
 
         let mut result = None;
         loop {
@@ -511,7 +505,10 @@ impl Decoder {
                     if let Err(e) = swr.run(&f, &mut out) {
                         crate::error!("avplayer: audio resample: {e}");
                     } else {
-                        result = Some(AudioFrame { ts_ms: ts, pcm: out.data(0).to_vec() });
+                        // (The plane is padded to the line size: only
+                        // samples x channels x 2 bytes are audio.)
+                        let n = (out.samples() * channels * 2).min(out.data(0).len());
+                        result = Some(AudioFrame { ts_ms: ts, pcm: out.data(0)[..n].to_vec() });
                     }
                     break;
                 }
@@ -533,16 +530,14 @@ impl Decoder {
             while !found && !demux_done {
                 let mut p = Packet::empty();
                 match p.read(input) {
-                    Ok(()) => match p.stream() {
-                        1 => {
+                    Ok(()) => {
+                        if Some(p.stream()) == ai {
                             apkt.push_back(p);
                             found = true;
-                        }
-                        0 => {
+                        } else if Some(p.stream()) == vi {
                             vpkt.push_back(p);
                         }
-                        _ => {}
-                    },
+                    }
                     Err(_) => demux_done = true,
                 }
             }
@@ -615,14 +610,15 @@ mod tests {
             "-c:a",
             "aac",
         ])
-        .arg("/tmp/tlg_t7_test.mp4")
+        .arg(std::env::temp_dir().join(format!("tlg_avplayer_test_{}.mp4", std::process::id())))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
         if cmd.status().map(|s| s.success()).unwrap_or(false) != true {
             eprintln!("avplayer test: ffmpeg CLI unavailable, skipping");
             return;
         }
-        let path = std::path::Path::new("/tmp/tlg_t7_test.mp4");
+        let file = std::env::temp_dir().join(format!("tlg_avplayer_test_{}.mp4", std::process::id()));
+        let path = file.as_path();
         let info = probe(path).expect("probe of generated sample");
         assert!(!info.streams.is_empty(), "probe found no streams");
         let v = info.streams.iter().position(|d| d.video);
@@ -639,6 +635,15 @@ mod tests {
                 }
             }
         }
+        let mut pcm = 0;
+        while let Ok(Some(f)) = d.next_audio() {
+            assert_eq!(f.pcm.len() % 2, 0);
+            pcm += f.pcm.len();
+        }
+        let _ = std::fs::remove_file(path);
         assert!(frames > 0, "decoded no video frames from generated sample");
+        assert_eq!(d.video_info.frame_w, 64);
+        // ~1 s of 48 kHz mono S16 (AAC priming and padding aside).
+        assert!(pcm > 80_000 && pcm < 110_000, "pcm bytes {pcm}");
     }
 }
