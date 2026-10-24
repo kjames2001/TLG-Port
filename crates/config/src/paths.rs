@@ -78,12 +78,21 @@ impl Paths {
         Paths::installed(&exe_dir)
     }
 
-    /// The installed release's paths (`%APPDATA%\TLG`, `%LOCALAPPDATA%\TLG`)
+    /// The installed release's paths (`%APPDATA%\TLG`, `%LOCALAPPDATA%\TLG`
+    /// on Windows; `$XDG_CONFIG_HOME/tlg`, `$XDG_DATA_HOME/tlg` on Linux)
     /// for a program in `exe_dir`, whatever its layout.
     pub fn installed(exe_dir: &Path) -> Paths {
-        let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
-        let user = env_dir("APPDATA").join("TLG");
-        let cache = env_dir("LOCALAPPDATA").join("TLG");
+        #[cfg(windows)]
+        let (user, cache) = {
+            let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
+            (env_dir("APPDATA").join("TLG"), env_dir("LOCALAPPDATA").join("TLG"))
+        };
+        #[cfg(target_os = "linux")]
+        let (user, cache) = {
+            // (No $HOME: there is no per-user place, the app's own folder.)
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| exe_dir.to_path_buf());
+            (std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config")).join("tlg"), std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local").join("share")).join("tlg"))
+        };
         Paths { layout: Layout::User, exe_dir: exe_dir.to_path_buf(), user, game_root: cache.join("game"), cache }
     }
 
@@ -171,7 +180,12 @@ mod tests {
             std::fs::write(rel.join(RELEASE_MARKER), "").unwrap();
             let p = Paths::for_exe(&rel.join("tlg.exe"));
             assert_eq!(p.layout, Layout::User);
+            // (Windows: %APPDATA%\TLG; Linux: $XDG_CONFIG_HOME/tlg,
+            // $XDG_DATA_HOME/tlg.)
+            #[cfg(windows)]
             assert!(p.user.ends_with("TLG") && p.cache.ends_with("TLG"));
+            #[cfg(target_os = "linux")]
+            assert!(p.user.ends_with("tlg") && p.cache.ends_with("tlg"));
 
             std::fs::write(rel.join(PORTABLE_MARKER), "").unwrap();
             let p = Paths::for_exe(&rel.join("tlg.exe"));

@@ -14,40 +14,69 @@
 
 #![windows_subsystem = "windows"]
 
+#[cfg(windows)]
 mod controls;
+#[cfg(windows)]
 mod display;
 mod files;
+#[cfg(windows)]
 mod game;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
 mod sys;
+#[cfg(windows)]
 mod ui;
 
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use tlg_config::bindings::Bindings;
+#[cfg(windows)]
 use tlg_config::paths::Paths;
+#[cfg(windows)]
 use tlg_config::settings::Settings;
+#[cfg(windows)]
 use ui::{Builder, Scale, wide};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Controls::*;
+#[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(windows)]
 pub const TITLE: &str = "The Last Guardian PC port";
+#[cfg(windows)]
 const CLIENT: (i32, i32) = (780, 600);
 
 /// Posted when the game process exits (WPARAM: exit code).
+#[cfg(windows)]
 pub const WM_GAME_EXIT: u32 = WM_APP + 2;
 /// Retries a game exit that arrived while a modal dialog held the app.
+#[cfg(windows)]
 const TIMER_RETRY: usize = 2;
 
+#[cfg(windows)]
 const ID_TABS: i32 = 10;
+#[cfg(windows)]
 const ID_PLAY: i32 = 901;
+#[cfg(windows)]
 const ID_RESET: i32 = 903;
+#[cfg(windows)]
 const ID_LOGS: i32 = 904;
+#[cfg(windows)]
 const ID_STATUS_BAR: i32 = 906;
 
+#[cfg(windows)]
 pub struct App {
     pub hwnd: HWND,
     pub scale: Scale,
@@ -72,6 +101,7 @@ pub struct App {
     pub running: Option<u32>,
 }
 
+#[cfg(windows)]
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Game exits that could not be handled yet (a message box or dialog
@@ -80,6 +110,7 @@ thread_local! {
 }
 
 /// Handles a game exit, or keeps it for a retry.
+#[cfg(windows)]
 fn event(hwnd: HWND, wp: WPARAM) {
     if with_app(|app| game_exited(app, wp as u32 as i32)).is_none() {
         PENDING.with(|p| p.borrow_mut().push(wp));
@@ -89,10 +120,12 @@ fn event(hwnd: HWND, wp: WPARAM) {
 
 /// Runs `f` on the app unless it is already borrowed (a nested message
 /// during a modal loop): then None.
+#[cfg(windows)]
 pub fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+#[cfg(windows)]
 impl App {
     /// A control builder for the main window (records the control for re-layout).
     pub fn builder(&self) -> Builder {
@@ -159,6 +192,7 @@ impl App {
 
 /// Starts the game (the launcher minimized while it runs; it comes back
 /// when the game exits and reports a crash).
+#[cfg(windows)]
 fn play(app: &mut App) {
     if app.running.is_some() {
         return;
@@ -189,12 +223,14 @@ fn play(app: &mut App) {
 }
 
 /// The newest run folder in the logs (a game session's log and crash report).
+#[cfg(windows)]
 fn newest_log(paths: &Paths) -> Option<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(paths.logs()).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     v.sort();
     v.pop()
 }
 
+#[cfg(windows)]
 fn game_exited(app: &mut App, code: i32) {
     app.running = None;
     app.update_play();
@@ -226,6 +262,7 @@ fn game_exited(app: &mut App, code: i32) {
     }
 }
 
+#[cfg(windows)]
 fn reset_settings(app: &mut App) {
     let text = "Reset the display settings and the key bindings to their defaults?\n\nThe current files are kept as settings.txt.bak and input.txt.bak.";
     if unsafe { ui::message(app.hwnd, text, TITLE, MB_ICONQUESTION | MB_OKCANCEL) } != IDOK {
@@ -248,6 +285,7 @@ fn reset_settings(app: &mut App) {
     app.set_status("Settings reset.");
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match msg {
         WM_COMMAND => {
@@ -307,6 +345,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+#[cfg(windows)]
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -416,6 +455,7 @@ fn main() {
 /// An update: an empty profile takes over the most recently used earlier
 /// version's (tlg_config::carry). Returns the paths to use and the status
 /// line about it.
+#[cfg(windows)]
 fn carry_over(paths: Paths) -> (Paths, Option<String>) {
     use tlg_config::carry;
     if !carry::is_empty(&paths) {
@@ -433,6 +473,7 @@ fn carry_over(paths: Paths) -> (Paths, Option<String>) {
 
 /// The opening status line: a game still running, or a previous session
 /// that did not end normally.
+#[cfg(windows)]
 fn startup_status(app: &mut App) {
     let marker = app.paths.running_marker();
     let Ok(t) = std::fs::read_to_string(&marker) else { return };
@@ -443,5 +484,16 @@ fn startup_status(app: &mut App) {
         app.set_status("The game is running.");
     } else {
         app.set_status("The previous session did not end normally; Open logs shows its log.");
+    }
+}
+
+/// The Linux launcher (eframe/egui): the same tlg_config settings, the same
+/// game folder checks (crate::files) and the same Play/exit handling as the
+/// Windows dialog above.
+#[cfg(target_os = "linux")]
+fn main() {
+    if let Err(e) = linux::app::app_run() {
+        eprintln!("tlg-launcher: {e}");
+        std::process::exit(1);
     }
 }
