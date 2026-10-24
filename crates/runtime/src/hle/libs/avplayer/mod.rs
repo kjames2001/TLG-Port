@@ -8,6 +8,10 @@
 //! memory, 16-row aligned planes with crop offsets); audio as interleaved
 //! 16-bit PCM in buffers from its `allocate` callback.
 
+#[cfg(windows)]
+mod mf;
+#[cfg(target_os = "linux")]
+#[path = "ffmpeg.rs"]
 mod mf;
 
 use crate::hle::{Registry, call_guest, cstr};
