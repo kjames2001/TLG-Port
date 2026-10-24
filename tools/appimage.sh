@@ -36,13 +36,27 @@ install -m755 "$BIN/tlg" "$BIN/tlg-launcher" "$APPDIR/usr/bin/"
 # The installed-release marker (crates/config/src/paths.rs).
 : > "$APPDIR/usr/bin/tlg-release.txt"
 
-# FFmpeg (and what it pulls in that a desktop may lack): every library the
-# two programs need that is not part of the host's base system.
-host_libs='^(linux-vdso|ld-linux|libc|libm|libdl|libpthread|librt|libgcc_s|libstdc\+\+|libX|libxcb|libGL|libEGL|libvulkan|libpipewire|libspa|libdbus|libsystemd|libwayland|libxkbcommon|libasound|libpulse|libudev|libdrm|libgbm|libz)\.'
+# FFmpeg and its codec libraries are bundled. Libraries that must match the
+# host are not: glibc, the display and audio servers' client libraries (X11,
+# xcb, Wayland, PipeWire, ALSA, PulseAudio), GPU drivers and their loaders
+# (Vulkan, GL, DRM, VA-API, VDPAU, OpenCL), and the system services ones
+# (D-Bus, systemd/udev, fontconfig/freetype, GLib), as in AppImage's
+# excludelist.
+host_lib() {
+  case "$1" in
+    linux-vdso*|ld-linux*|libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|libutil.so*|libgcc_s.so*|libstdc++.so*) return 0 ;;
+    libX11*|libXau*|libXdmcp*|libXext*|libXfixes*|libXrender*|libXi.so*|libXrandr*|libXcursor*|libxcb*|libxkbcommon*|libwayland-*) return 0 ;;
+    libGL*|libEGL*|libGLX*|libOpenGL*|libvulkan*|libdrm*|libgbm*|libva*|libvdpau*|libOpenCL*) return 0 ;;
+    libpipewire-*|libspa-*|libasound*|libpulse*|libjack*) return 0 ;;
+    libdbus-*|libsystemd*|libudev*|libselinux*|libblkid*|libmount*|libz.so*|libfontconfig*|libfreetype*|libexpat*|libuuid*) return 0 ;;
+    libglib-2.0*|libgio-2.0*|libgobject-2.0*|libgmodule-2.0*|libgthread-2.0*|libffi.so*|libpcre2-8*) return 0 ;;
+  esac
+  return 1
+}
 for exe in "$APPDIR/usr/bin/tlg" "$APPDIR/usr/bin/tlg-launcher"; do
   ldd "$exe" | awk '/=> \//{print $1" "$3}'
 done | sort -u | while read -r name path; do
-  if [[ ! "$name" =~ $host_libs ]]; then
+  if ! host_lib "$name"; then
     cp -L "$path" "$APPDIR/usr/lib/"
   fi
 done
