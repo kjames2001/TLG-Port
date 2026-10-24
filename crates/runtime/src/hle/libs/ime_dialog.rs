@@ -151,6 +151,7 @@ fn set_hwnd(hwnd: isize) {
     }
 }
 
+#[cfg(windows)]
 mod native {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -292,6 +293,105 @@ mod native {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod native {
+    use std::ffi::OsString;
+    use std::io::Read as _;
+    use std::process::{Child, Command, Stdio};
+
+    /// The running dialog child (zenity/kdialog), if any.
+    static CHILD: parking_lot::Mutex<Option<Child>> = parking_lot::Mutex::new(None);
+
+    /// Spawns the tool, registers it in CHILD and waits for it. On success
+    /// (exit 0) returns the stdout trimmed of the trailing newline and
+    /// truncated to max_len chars; a non-zero exit (or a kill by `close`)
+    /// is a cancel and returns Ok(None). A spawn failure is Err.
+    fn run(bin: &str, args: &[OsString], max_len: u32) -> std::io::Result<Option<String>> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut out = child.stdout.take();
+        *CHILD.lock() = Some(child);
+        // Wait on the registered child: `close` may kill it from another
+        // thread in the meantime, which the wait returns as a failure.
+        let ok = CHILD
+            .lock()
+            .as_mut()
+            .and_then(|c| c.wait().ok())
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let text = ok.then(|| {
+            let mut s = String::new();
+            match out.as_mut() {
+                Some(mut o) => {
+                    if o.read_to_string(&mut s).is_err() {
+                        return None;
+                    }
+                }
+                None => {}
+            }
+            Some(s)
+        })
+        .flatten();
+        *CHILD.lock() = None;
+        Ok(text.map(|t| t.trim_end_matches('\n').chars().take(max_len as usize).collect()))
+    }
+
+    /// Shows a native entry dialog (zenity, falling back to kdialog) and
+    /// waits for it, as the Windows edit box blocks on its message loop.
+    pub fn prompt(title: &str, initial: &str, max_len: u32) {
+        crate::log::set_thread_name("ime");
+        let title = title.to_string();
+        let r = run(
+            "zenity",
+            &[
+                OsString::from("--entry"),
+                OsString::from("--title"),
+                OsString::from(&title),
+                OsString::from("--text"),
+                OsString::from(&title),
+                OsString::from("--entry-text"),
+                OsString::from(initial),
+            ],
+            max_len,
+        )
+        .or_else(|_| {
+            run(
+                "kdialog",
+                &[
+                    OsString::from("--inputbox"),
+                    OsString::from(&title),
+                    OsString::from(initial),
+                    OsString::from("--title"),
+                    OsString::from(&title),
+                ],
+                max_len,
+            )
+        });
+        match r {
+            Ok(t) => super::native_done(t),
+            // Neither tool is on PATH: complete with the initial text.
+            Err(_) => {
+                crate::warn!("ime dialog: neither zenity nor kdialog found, completing with the initial text");
+                super::native_done(Some(initial.to_string()));
+            }
+        }
+    }
+
+    pub fn close(_hwnd: isize) {
+        // Kills the dialog child if it is still running, as PostMessage
+        // WM_CLOSE ends the Windows message loop.
+        if let Some(mut child) = CHILD.lock().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        super::native_done(None);
     }
 }
 
