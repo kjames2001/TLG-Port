@@ -22,6 +22,11 @@ pub fn frame(ctx: &egui::Context, app: &mut App, tab: &mut Tab) {
     for code in app.take_exits() {
         app.game_exited(code);
     }
+    // (egui redraws only on input: while the game runs, wake up to see its
+    // exit, as WM_GAME_EXIT does on Windows.)
+    if app.running.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
 
     // (A dialog decides the answer; it keeps showing until a button of its
     // window is pressed, one pending at a time.)

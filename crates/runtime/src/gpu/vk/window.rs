@@ -1329,7 +1329,15 @@ unsafe extern "C" fn x_err_handler(_d: *mut x11_dl::xlib::Display, _e: *mut x11_
 fn handle_key_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, k: x11_dl::xlib::XKeyEvent, down: bool) {
     use x11_dl::xlib::*;
     let Some(x) = Xlib_cached() else { return };
-    let ks = unsafe { (x.XkbKeycodeToKeysym) (d, k.keycode as u8, 0, 0) };
+    let mut ks = unsafe { (x.XkbKeycodeToKeysym) (d, k.keycode as u8, 0, 0) };
+    // Keypad keys with Num Lock on are digits (VK_NUMPAD0-9, VK_DECIMAL), as
+    // on Windows; their first level is the navigation keysym (KP_Home...).
+    if k.state & Mod2Mask != 0 && (x11_dl::keysym::XK_KP_Home..=x11_dl::keysym::XK_KP_Delete).contains(&(ks as u32)) {
+        let alt = unsafe { (x.XkbKeycodeToKeysym) (d, k.keycode as u8, 0, 1) };
+        if alt != 0 {
+            ks = alt;
+        }
+    }
     let Some(vk) = crate::os::linux::keymap::vk_from_keysym(ks as u64) else {
         // (A keysym with no Windows key (dead keys, multi_key...): not game
         // input on this layout.)

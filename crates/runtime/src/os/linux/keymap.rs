@@ -42,7 +42,8 @@ pub fn vk_from_keysym(keysym: u64) -> Option<u8> {
         keysym::XK_space => 0x20,
         keysym::XK_Escape => 0x1B,
         keysym::XK_Pause => 0x13,
-        keysym::XK_Print => 0x37, // Print Screen (VK_SNAPSHOT)
+        keysym::XK_Print => 0x2C, // Print Screen (VK_SNAPSHOT)
+        keysym::XK_Menu => 0x5D, // context-menu key (VK_APPS)
         keysym::XK_Up => 0x26,
         keysym::XK_Down => 0x28,
         keysym::XK_Left => 0x25,
@@ -101,7 +102,6 @@ pub fn vk_from_keysym(keysym: u64) -> Option<u8> {
         keysym::XK_KP_Page_Down => 0x22,
 
         // OEM punctuation (US layout, as Windows' scancode mapping does).
-        keysym::XK_asterisk => 0xBF, // (*) is the shift of / (US)
         keysym::XK_onesuperior => 0xC0,
         keysym::XK_grave => 0xC0, // (VK_OEM_3, ` / ~)
         keysym::XK_asciitilde => 0xC0,
@@ -121,10 +121,10 @@ pub fn vk_from_keysym(keysym: u64) -> Option<u8> {
         keysym::XK_braceleft => 0xDB,
         keysym::XK_backslash => 0xDC, // (VK_OEM_5)
         keysym::XK_bar => 0xDC,
-        keysym::XK_apostrophe => 0xDE, // (VK_OEM_6)
+        keysym::XK_apostrophe => 0xDE, // (VK_OEM_7)
         keysym::XK_quoteright => 0xDE,
-        keysym::XK_bracketright => 0xDF, // (VK_OEM_7)
-        keysym::XK_braceright => 0xDF,
+        keysym::XK_bracketright => 0xDD, // (VK_OEM_6)
+        keysym::XK_braceright => 0xDD,
         keysym::XK_numbersign => 0xDE, // (#) shift of ' (some layouts)
         _ => return None,
     })
@@ -182,6 +182,8 @@ mod tests {
         assert_eq!(vk_from_keysym(keysym::XK_bracketleft as u64), Some(0xDB));
         assert_eq!(vk_from_keysym(keysym::XK_backslash as u64), Some(0xDC));
         assert_eq!(vk_from_keysym(keysym::XK_apostrophe as u64), Some(0xDE));
+        assert_eq!(vk_from_keysym(keysym::XK_bracketright as u64), Some(0xDD));
+        assert_eq!(vk_from_keysym(keysym::XK_Print as u64), Some(0x2C));
         assert_eq!(vk_from_keysym(keysym::XK_KP_5 as u64), Some(0x65));
         assert_eq!(vk_from_keysym(keysym::XK_KP_Enter as u64), Some(0x0D));
     }
