@@ -1,15 +1,15 @@
-//! Output window (Win32) running its own message loop thread.
+//! Output window running its own message-pump thread: Win32 on Windows, X11
+//! via `x11-dl` on Linux (Wayland desktops serve it through XWayland).
 //!
 //! Display modes (settings.txt, `config`): windowed (resizable), borderless
-//! (the monitor's whole area, no mode change) and fullscreen (exclusive:
-//! the monitor switches to the chosen resolution and refresh rate while the
-//! window is active; the desktop mode comes back on Alt+Tab and at exit).
-//! Alt+Enter or F11 switches between windowed and full screen (borderless,
-//! or exclusive when that is the configured mode); the choice is kept in
-//! settings.txt. The process is per-monitor DPI aware (main.rs): sizes are
-//! physical pixels, and a window moved to a monitor of another scale takes
-//! the size Windows suggests. Display changes (resolution, monitors added or
-//! removed) refit full-screen windows to their monitor.
+//! (the monitor's whole area, no mode change) and fullscreen (exclusive on
+//! Windows: the monitor switches to the chosen resolution and refresh rate
+//! while the window is active, and the desktop mode comes back on Alt+Tab
+//! and at exit; on Linux it is borderless at the desktop resolution - no
+//! Xrandr mode switch). Alt+Enter or F11 switches between windowed and full
+//! screen (borderless, or exclusive when that is the configured mode); the
+//! choice is kept in settings.txt. Display changes (resolution, monitors
+//! added or removed) refit full-screen windows to their monitor.
 //!
 //! Keyboard state comes from key messages (left/right modifiers kept apart).
 //! The mouse is read as raw input (relative counts, no pointer acceleration)
@@ -20,17 +20,33 @@ use crate::config::DisplayMode;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
+
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE, RegisterRawInputDevices};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Window {
+    #[cfg(windows)]
     pub hwnd: isize,
+    #[cfg(windows)]
     pub hinstance: isize,
+    /// The X display connection (owned by the ui thread), as an address.
+    #[cfg(target_os = "linux")]
+    pub dpy: usize,
+    /// The output window id (the Xlib Vulkan surface).
+    #[cfg(target_os = "linux")]
+    pub xwin: u64,
 }
 
 static WINDOW: OnceLock<Window> = OnceLock::new();
@@ -59,33 +75,62 @@ struct Display {
     mode: DisplayMode,
     /// The full-screen mode Alt+Enter switches to.
     full: DisplayMode,
-    /// The windowed placement to return to from full screen.
+    /// The windowed placement to return to from full screen: (x, y, w, h).
+    #[cfg(target_os = "linux")]
+    windowed: Option<(i32, i32, i32, i32)>,
+    /// The windowed placement to return to from full screen (a rect).
+    #[cfg(windows)]
     windowed: Option<RECT>,
     /// Exclusive mode: (width, height, refresh Hz; 0 = current).
     exclusive: (u32, u32, u32),
 }
 
-static DISPLAY: Mutex<Display> = Mutex::new(Display { mode: DisplayMode::Windowed, full: DisplayMode::Borderless, windowed: None, exclusive: (0, 0, 0) });
-
-/// Posted to the window: switch the display mode (WPARAM 0 toggle, 1
-/// windowed, 2 borderless, 3 fullscreen).
-const WM_APP_DISPLAY: u32 = WM_APP + 10;
+static DISPLAY: Mutex<Display> = Mutex::new(Display {
+    mode: DisplayMode::Windowed,
+    full: DisplayMode::Borderless,
+    #[cfg(target_os = "linux")]
+    windowed: None,
+    #[cfg(windows)]
+    windowed: None,
+    exclusive: (0, 0, 0),
+});
 
 /// Switches the display mode from another thread (control `display`):
 /// None toggles as Alt+Enter does.
 pub fn request_mode(m: Option<DisplayMode>) -> Result<(), String> {
-    let w = WINDOW.get().ok_or("no window (headless run)")?;
     let code = match m {
         None => 0,
         Some(DisplayMode::Windowed) => 1,
         Some(DisplayMode::Borderless) => 2,
         Some(DisplayMode::Fullscreen) => 3,
     };
-    unsafe { PostMessageW(w.hwnd as HWND, WM_APP_DISPLAY, code, 0) };
+    #[cfg(windows)]
+    {
+        let w = WINDOW.get().ok_or("no window (headless run)")?;
+        unsafe { PostMessageW(w.hwnd as HWND, WM_APP_DISPLAY, code, 0) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = WINDOW.get().ok_or("no window (headless run)")?;
+        // The ui thread owns the display connection: it polls this on its
+        // loop (the PostMessageW equivalent).
+        MODE_REQ.store(code, Ordering::SeqCst);
+    }
     Ok(())
 }
 
+/// Pending display-mode request for the ui thread (Linux; 0 toggle, 1
+/// windowed, 2 borderless, 3 fullscreen; 4 = nothing pending).
+#[cfg(target_os = "linux")]
+static MODE_REQ: AtomicI32 = AtomicI32::new(4);
+
+#[cfg(windows)]
+/// Posted to the window: switch the display mode (WPARAM 0 toggle, 1
+/// windowed, 2 borderless, 3 fullscreen).
+const WM_APP_DISPLAY: u32 = WM_APP + 10;
+
 /// The monitor whose display mode was switched (device name, NUL-terminated).
+#[cfg(windows)]
 static SWITCHED: Mutex<Option<Vec<u16>>> = Mutex::new(None);
 
 pub fn get() -> Option<&'static Window> {
@@ -130,15 +175,40 @@ pub fn mouse_live() -> bool {
     CAPTURED.load(Ordering::Relaxed) || crate::log::elapsed_ms() as i64 <= INJECTED_UNTIL.load(Ordering::Relaxed)
 }
 
+/// Returns a monitor switched for exclusive fullscreen to its desktop mode
+/// (any thread; also at exit and after a crash). True if one was switched.
+#[cfg(windows)]
+pub fn restore_display() -> bool {
+    let dev = SWITCHED.lock().take();
+    let Some(dev) = dev else { return false };
+    unsafe { ChangeDisplaySettingsExW(dev.as_ptr(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null()) };
+    crate::info!("display: desktop mode restored");
+    true
+}
+
+/// Linux keeps the desktop mode (fullscreen is borderless at the resolution
+/// the compositor gives): there is nothing to switch back from.
+#[cfg(target_os = "linux")]
+pub fn restore_display() -> bool {
+    false
+}
+
+#[cfg(windows)]
 const VK_SHIFT: usize = 0x10;
+#[cfg(windows)]
 const VK_CONTROL: usize = 0x11;
+#[cfg(windows)]
 const VK_MENU: usize = 0x12;
+#[cfg(windows)]
 const VK_RETURN: u32 = 0x0D;
+#[cfg(windows)]
 const VK_F4: u32 = 0x73;
+#[cfg(windows)]
 const VK_F11: u32 = 0x7A;
 
 /// The left/right-specific key of a key message (Shift by scan code, Ctrl
 /// and Alt by the extended-key flag).
+#[cfg(windows)]
 fn specific_vk(wp: WPARAM, lp: LPARAM) -> usize {
     let vk = wp & 0xFF;
     let extended = (lp >> 24) & 1 != 0;
@@ -166,19 +236,26 @@ fn specific_vk(wp: WPARAM, lp: LPARAM) -> usize {
     }
 }
 
-fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
-    let vk = specific_vk(wp, lp);
+/// Stores a key state and keeps the generic modifier (VK_SHIFT/Ctrl/Alt)
+/// down while either side is.
+fn store_key(vk: u8, down: bool) {
+    let vk = vk as usize;
     KEYS[vk].store(down, Ordering::Relaxed);
-    // The generic modifier is down while either side is.
     let generic = match vk {
-        0xA0 | 0xA1 => Some((VK_SHIFT, 0xA0, 0xA1)),
-        0xA2 | 0xA3 => Some((VK_CONTROL, 0xA2, 0xA3)),
-        0xA4 | 0xA5 => Some((VK_MENU, 0xA4, 0xA5)),
+        0xA0 | 0xA1 => Some((0x10, 0xA0, 0xA1)),
+        0xA2 | 0xA3 => Some((0x11, 0xA2, 0xA3)),
+        0xA4 | 0xA5 => Some((0x12, 0xA4, 0xA5)),
         _ => None,
     };
     if let Some((g, l, r)) = generic {
         KEYS[g].store(KEYS[l].load(Ordering::Relaxed) || KEYS[r].load(Ordering::Relaxed), Ordering::Relaxed);
     }
+}
+
+/// Records a key message (Windows).
+#[cfg(windows)]
+fn set_key(wp: WPARAM, lp: LPARAM, down: bool) {
+    store_key(specific_vk(wp, lp) as u8, down);
 }
 
 fn clear_input() {
@@ -191,89 +268,18 @@ fn clear_input() {
     WHEEL.store(0, Ordering::Relaxed);
 }
 
-/// Confines the (hidden) cursor to the client area.
-unsafe fn clip(hwnd: HWND) {
-    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe {
-        GetClientRect(hwnd, &mut r);
-        let mut tl = POINT { x: r.left, y: r.top };
-        let mut br = POINT { x: r.right, y: r.bottom };
-        ClientToScreen(hwnd, &mut tl);
-        ClientToScreen(hwnd, &mut br);
-        let screen = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
-        ClipCursor(&screen);
-    }
-}
-
-unsafe fn capture(hwnd: HWND) {
-    if CAPTURED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
-        clip(hwnd);
-        ShowCursor(0);
-    }
-    MOUSE_DX.store(0, Ordering::Relaxed);
-    MOUSE_DY.store(0, Ordering::Relaxed);
-}
-
-unsafe fn release() {
-    if !CAPTURED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
-        ClipCursor(std::ptr::null());
-        ShowCursor(1);
-    }
-    MOUSE_BUTTONS.store(0, Ordering::Relaxed);
-}
-
-unsafe fn raw_input(lp: LPARAM) {
-    let mut ri: RAWINPUT = unsafe { std::mem::zeroed() };
-    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
-    let n = unsafe { GetRawInputData(lp as HRAWINPUT, RID_INPUT, &mut ri as *mut RAWINPUT as *mut _, &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32) };
-    if n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE || !CAPTURED.load(Ordering::Relaxed) {
-        return;
-    }
-    let m = unsafe { ri.data.mouse };
-    // (Absolute-position devices such as tablets and remote desktops are not
-    // raw counts: MOUSE_MOVE_ABSOLUTE.)
-    // (Into the game camera at once - `input::mouse_motion` - or kept for
-    // the pad read.)
-    if m.usFlags & 1 == 0 && !crate::input::mouse_motion(m.lLastX as i64, m.lLastY as i64) {
-        MOUSE_DX.fetch_add(m.lLastX as i64, Ordering::Relaxed);
-        MOUSE_DY.fetch_add(m.lLastY as i64, Ordering::Relaxed);
-    }
-    let flags = unsafe { m.Anonymous.Anonymous.usButtonFlags } as u32;
-    let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
-    for b in 0..5 {
-        let (down, up) = (1u32 << (2 * b), 2u32 << (2 * b));
-        if flags & down != 0 {
-            MOUSE_BUTTONS.fetch_or(1 << b, Ordering::Relaxed);
-        }
-        if flags & up != 0 {
-            MOUSE_BUTTONS.fetch_and(!(1 << b), Ordering::Relaxed);
-        }
-    }
-    if flags & RI_MOUSE_WHEEL as u32 != 0 {
-        WHEEL.fetch_add(data as i32 / 120, Ordering::Relaxed);
-    }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// A monitor: its handle, whole area, work area (without the taskbar) and
 /// device name (NUL-terminated).
+#[cfg(windows)]
 struct Monitor {
-    handle: HMONITOR,
+    handle: windows_sys::Win32::Graphics::Gdi::HMONITOR,
     rect: RECT,
     work: RECT,
     device: Vec<u16>,
 }
 
-unsafe fn monitor_info(h: HMONITOR) -> Option<Monitor> {
+#[cfg(windows)]
+unsafe fn monitor_info(h: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<Monitor> {
     let mut mi: MONITORINFOEXW = unsafe { std::mem::zeroed() };
     mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     if unsafe { GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO) } == 0 {
@@ -285,17 +291,19 @@ unsafe fn monitor_info(h: HMONITOR) -> Option<Monitor> {
     Some(Monitor { handle: h, rect: mi.monitorInfo.rcMonitor, work: mi.monitorInfo.rcWork, device })
 }
 
-unsafe extern "system" fn enum_monitor(h: HMONITOR, _dc: HDC, _r: *mut RECT, data: LPARAM) -> windows_sys::core::BOOL {
-    let v = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+#[cfg(windows)]
+unsafe extern "system" fn enum_monitor(h: windows_sys::Win32::Graphics::Gdi::HMONITOR, _dc: windows_sys::Win32::Graphics::Gdi::HDC, _r: *mut RECT, data: LPARAM) -> windows_sys::core::BOOL {
+    let v = unsafe { &mut *(data as *mut Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR>) };
     v.push(h);
     1
 }
 
-/// The monitor named in settings (a device name such as \\.\DISPLAY2), or
+/// The monitor named in settings (a device name such as \\\\.\\DISPLAY2), or
 /// the primary one.
+#[cfg(windows)]
 unsafe fn find_monitor(name: &str) -> Option<Monitor> {
-    let mut hs: Vec<HMONITOR> = Vec::new();
-    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut hs as *mut Vec<HMONITOR> as LPARAM) };
+    let mut hs: Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(enum_monitor), &mut hs as *mut Vec<windows_sys::Win32::Graphics::Gdi::HMONITOR> as LPARAM) };
     let all: Vec<Monitor> = hs.into_iter().filter_map(|h| unsafe { monitor_info(h) }).collect();
     let dev = |m: &Monitor| String::from_utf16_lossy(&m.device[..m.device.len() - 1]);
     if !name.eq_ignore_ascii_case("primary") {
@@ -308,27 +316,61 @@ unsafe fn find_monitor(name: &str) -> Option<Monitor> {
     unsafe { monitor_info(primary) }
 }
 
+#[cfg(windows)]
 unsafe fn window_monitor(hwnd: HWND) -> Option<Monitor> {
     unsafe { monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
 }
 
-const WINDOWED_STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
-const FULL_STYLE: WINDOW_STYLE = WS_POPUP;
-
-/// The window rect for a client size at the window's DPI.
-unsafe fn frame_for_client(hwnd: HWND, w: i32, h: i32) -> (i32, i32) {
-    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    unsafe { AdjustWindowRectExForDpi(&mut r, WINDOWED_STYLE, 0, 0, dpi) };
-    (r.right - r.left, r.bottom - r.top)
-}
+#[cfg(windows)]
+const WINDOWED_STYLE: windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_STYLE = windows_sys::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW;
+#[cfg(windows)]
+const FULL_STYLE: windows_sys::Win32::UI::WindowsAndMessaging::WINDOW_STYLE = windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP;
 
 /// The default windowed client size on a monitor: settings, else the
 /// largest 16:9 area within 3/4 of its work area.
+#[cfg(windows)]
 fn windowed_client(m: &Monitor) -> (i32, i32) {
     let work = ((m.work.right - m.work.left).max(0) as u32, (m.work.bottom - m.work.top).max(0) as u32);
     let (w, h) = tlg_config::settings::window_size(crate::config::settings(), work);
     (w as i32, h as i32)
+}
+
+/// The X root size (the Xinerama span for a multihead server), from the
+/// display in `get()` (opened by the ui thread).
+#[cfg(target_os = "linux")]
+fn root_size() -> Option<(i32, i32)> {
+    let w = WINDOW.get()?;
+    let d = w.dpy as *mut x11_dl::xlib::Display;
+    let x = match Xlib_cached() {
+        Some(x) => x,
+        None => return None,
+    };
+    let root = unsafe { (x.XDefaultRootWindow) (d) };
+    let mut wa = unsafe { std::mem::zeroed::<x11_dl::xlib::XWindowAttributes>() };
+    unsafe { (x.XGetWindowAttributes) (d, root, &mut wa) };
+    let mut w = wa.width as i32;
+    let mut h = wa.height as i32;
+    if let Ok(xin) = x11_dl::xinerama::Xlib::open() {
+        let mut n = 0;
+        let infos = unsafe { (xin.XineramaQueryScreens) (d, &mut n) };
+        if !infos.is_null() && n > 0 {
+            let mut x0 = i64::MAX;
+            let mut y0 = i64::MAX;
+            let mut x1 = i64::MIN;
+            let mut y1 = i64::MIN;
+            for i in 0..n {
+                let info = unsafe { std::ptr::read(infos.add(i as usize) as *const x11_dl::xinerama::XineramaScreenInfo) };
+                x0 = x0.min(info.x_org as i64);
+                y0 = y0.min(info.y_org as i64);
+                x1 = x1.max(info.x_org as i64 + info.width as i64);
+                y1 = y1.max(info.y_org as i64 + info.height as i64);
+            }
+            unsafe { (x.XFree) (infos as *mut _) };
+            w = (x1 - x0) as i32;
+            h = (y1 - y0) as i32;
+        }
+    }
+    Some((w, h))
 }
 
 /// The size the game renders at (fixed when its executable loads): the
@@ -348,41 +390,73 @@ pub fn render_size() -> (u32, u32) {
     if let Some(r) = s.render_resolution {
         return r;
     }
-    let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
-    let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
-    let (w, h) = match s.display_mode {
-        DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
-        DisplayMode::Borderless => full,
-        DisplayMode::Windowed => {
-            let (w, h) = windowed_client(&m);
-            (w as u32, h as u32)
-        }
-    };
-    render_size_for(w, h)
+    #[cfg(windows)]
+    {
+        let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
+        let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
+        let (w, h) = match s.display_mode {
+            DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
+            DisplayMode::Borderless => full,
+            DisplayMode::Windowed => {
+                let (w, h) = windowed_client(&m);
+                (w as u32, h as u32)
+            }
+        };
+        render_size_for(w, h)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(full) = root_size().map(|(rw, rh)| (rw as u32, rh as u32)) else {
+            return (1920, 1080);
+        };
+        let (w, h) = match s.display_mode {
+            DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
+            DisplayMode::Borderless => full,
+            DisplayMode::Windowed => {
+                let (rw, rh) = root_size().unwrap_or((full.0 as i32, full.1 as i32));
+                let (w, h) = tlg_config::settings::window_size(crate::config::settings(), (rw as u32, rh as u32));
+                (w as u32, h as u32)
+            }
+        };
+        render_size_for(w, h)
+    }
+}
+
+/// The window rect for a client size at the window's DPI.
+#[cfg(windows)]
+unsafe fn frame_for_client(hwnd: HWND, w: i32, h: i32) -> (i32, i32) {
+    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    unsafe { AdjustWindowRectExForDpi(&mut r, WINDOWED_STYLE, 0, 0, dpi) };
+    (r.right - r.left, r.bottom - r.top)
 }
 
 /// Switches the monitor to the exclusive mode (only what differs from its
 /// current mode); false if Windows refused.
+#[cfg(windows)]
 unsafe fn switch_display(m: &Monitor, mode: (u32, u32, u32)) -> bool {
+    let (want_w, want_h, want_hz) = mode;
+    if want_w == 0 || want_h == 0 {
+        return false;
+    }
     let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
     dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
     if unsafe { EnumDisplaySettingsW(m.device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) } == 0 {
         return false;
     }
-    let (w, h, hz) = mode;
-    let want_w = if w > 0 { w } else { dm.dmPelsWidth };
-    let want_h = if h > 0 { h } else { dm.dmPelsHeight };
-    let want_hz = if hz > 0 { hz } else { dm.dmDisplayFrequency };
-    if (want_w, want_h, want_hz) == (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency) {
-        return true;
-    }
     dm.dmPelsWidth = want_w;
     dm.dmPelsHeight = want_h;
-    dm.dmDisplayFrequency = want_hz;
-    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    let r = unsafe { ChangeDisplaySettingsExW(m.device.as_ptr(), &dm, std::ptr::null_mut(), CDS_FULLSCREEN, std::ptr::null()) };
+    if want_hz != 0 {
+        dm.dmDisplayFrequency = want_hz;
+    }
+    let r = unsafe { ChangeDisplaySettingsW(&mut dm, CDS_TEST) };
+    if r != DISP_CHANGE_SUCCESSFUL {
+        crate::warn!("display: switching to {want_w}x{want_h} @ {want_hz} Hz failed (CDS_TEST {r}); staying at the desktop mode");
+        return false;
+    }
+    let r = unsafe { ChangeDisplaySettingsW(&mut dm, 0) };
     if r == DISP_CHANGE_SUCCESSFUL {
-        crate::info!("display: {} switched to {want_w}x{want_h} @ {want_hz} Hz", String::from_utf16_lossy(&m.device[..m.device.len() - 1]));
+        crate::info!("display: monitor {} switched to {want_w}x{want_h} @ {want_hz} Hz", String::from_utf16_lossy(&m.device[..m.device.len() - 1]));
         *SWITCHED.lock() = Some(m.device.clone());
         true
     } else {
@@ -391,18 +465,9 @@ unsafe fn switch_display(m: &Monitor, mode: (u32, u32, u32)) -> bool {
     }
 }
 
-/// Returns a monitor switched for exclusive fullscreen to its desktop mode
-/// (any thread; also at exit and after a crash). True if one was switched.
-pub fn restore_display() -> bool {
-    let dev = SWITCHED.lock().take();
-    let Some(dev) = dev else { return false };
-    unsafe { ChangeDisplaySettingsExW(dev.as_ptr(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null()) };
-    crate::info!("display: desktop mode restored");
-    true
-}
-
 /// Puts the window into `mode` (ui thread). (No lock is held across calls
 /// that send messages: the window procedure takes the same locks.)
+#[cfg(windows)]
 unsafe fn apply_mode(hwnd: HWND, mode: DisplayMode) {
     let (was, exclusive) = {
         let d = DISPLAY.lock();
@@ -463,6 +528,7 @@ fn mode_name(m: DisplayMode) -> &'static str {
 }
 
 /// Alt+Enter / F11: windowed <-> the full-screen mode.
+#[cfg(windows)]
 unsafe fn toggle_full(hwnd: HWND) {
     let (cur, full) = {
         let d = DISPLAY.lock();
@@ -474,6 +540,7 @@ unsafe fn toggle_full(hwnd: HWND) {
 }
 
 /// Keeps a full-screen window covering its monitor (after display changes).
+#[cfg(windows)]
 unsafe fn refit(hwnd: HWND) {
     let mode = DISPLAY.lock().mode;
     if mode == DisplayMode::Windowed {
@@ -489,6 +556,7 @@ unsafe fn refit(hwnd: HWND) {
 }
 
 /// Records the windowed client size in settings.txt (after a resize by the user).
+#[cfg(windows)]
 unsafe fn remember_size(hwnd: HWND) {
     if DISPLAY.lock().mode != DisplayMode::Windowed {
         return;
@@ -502,6 +570,89 @@ unsafe fn remember_size(hwnd: HWND) {
     }
 }
 
+/// Confines the (hidden) cursor to the client area.
+#[cfg(windows)]
+unsafe fn clip(hwnd: HWND) {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        GetClientRect(hwnd, &mut r);
+        let mut tl = POINT { x: r.left, y: r.top };
+        let mut br = POINT { x: r.right, y: r.bottom };
+        ClientToScreen(hwnd, &mut tl);
+        ClientToScreen(hwnd, &mut br);
+        let screen = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+        ClipCursor(&screen);
+    }
+}
+
+/// Captures the mouse: cursor confined to the window, hidden.
+#[cfg(windows)]
+unsafe fn capture(hwnd: HWND) {
+    if CAPTURED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        clip(hwnd);
+        ShowCursor(0);
+    }
+    MOUSE_DX.store(0, Ordering::Relaxed);
+    MOUSE_DY.store(0, Ordering::Relaxed);
+}
+
+/// Frees the mouse again (show the cursor).
+#[cfg(windows)]
+unsafe fn release() {
+    if !CAPTURED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        ClipCursor(std::ptr::null());
+        ShowCursor(1);
+    }
+    MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+}
+
+/// Raw mouse data (Windows): relative counts straight into the game camera,
+/// or kept for the pad read; buttons and the wheel are recorded.
+#[cfg(windows)]
+unsafe fn raw_input(lp: LPARAM) {
+    let mut ri: RAWINPUT = unsafe { std::mem::zeroed() };
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let n = unsafe { GetRawInputData(lp as HRAWINPUT, RID_INPUT, &mut ri as *mut RAWINPUT as *mut _, &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32) };
+    if n == u32::MAX || ri.header.dwType != RIM_TYPEMOUSE || !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let m = unsafe { ri.data.mouse };
+    // (Absolute-position devices such as tablets and remote desktops are not
+    // raw counts: MOUSE_MOVE_ABSOLUTE.)
+    // (Into the game camera at once - `input::mouse_motion` - or kept for
+    // the pad read.)
+    if m.usFlags & 1 == 0 && !crate::input::mouse_motion(m.lLastX as i64, m.lLastY as i64) {
+        MOUSE_DX.fetch_add(m.lLastX as i64, Ordering::Relaxed);
+        MOUSE_DY.fetch_add(m.lLastY as i64, Ordering::Relaxed);
+    }
+    let flags = unsafe { m.Anonymous.Anonymous.usButtonFlags } as u32;
+    let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
+    for b in 0..5 {
+        let (down, up) = (1u32 << (2 * b), 2u32 << (2 * b));
+        if flags & down != 0 {
+            MOUSE_BUTTONS.fetch_or(1 << b, Ordering::Relaxed);
+        }
+        if flags & up != 0 {
+            MOUSE_BUTTONS.fetch_and(!(1 << b), Ordering::Relaxed);
+        }
+    }
+    if flags & RI_MOUSE_WHEEL as u32 != 0 {
+        WHEEL.fetch_add(data as i32 / 120, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -635,101 +786,700 @@ pub fn create(title: &str) -> Result<&'static Window, String> {
     if let Some(w) = WINDOW.get() {
         return Ok(w);
     }
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(isize, isize), String>>();
-    let title = title.to_string();
-    std::thread::Builder::new()
-        .name("ui".into())
-        .spawn(move || unsafe {
-            crate::log::set_thread_name("ui");
-            // (Raw mouse input goes from here into the game camera: handled
-            // at once even while the GPU threads, above normal, keep cores
-            // busy. The thread waits for messages otherwise.)
-            {
-                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            }
-            let s = crate::config::settings();
-            {
-                let mut d = DISPLAY.lock();
-                d.full = if s.display_mode == DisplayMode::Fullscreen { DisplayMode::Fullscreen } else { DisplayMode::Borderless };
-                d.exclusive = (s.resolution.map_or(0, |r| r.0), s.resolution.map_or(0, |r| r.1), s.refresh_rate);
-            }
-            let hinst = GetModuleHandleW(std::ptr::null());
-            let class = wide("tlg_window");
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinst,
-                // (Resource 1, when the executable has an icon.)
-                hIcon: LoadIconW(hinst, 1 as _),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: std::ptr::null_mut(),
-            };
-            RegisterClassExW(&wc);
-            let Some(m) = find_monitor(&s.monitor) else {
-                let _ = tx.send(Err("no monitor found".into()));
-                return;
-            };
-            let (cw, ch) = windowed_client(&m);
-            let t = wide(&title);
-            // Created hidden at the monitor's work area, sized for its DPI below.
-            let hwnd = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                t.as_ptr(),
-                WINDOWED_STYLE,
-                m.work.left,
-                m.work.top,
-                cw,
-                ch,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null(),
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(isize, isize), String>>();
+        let title = title.to_string();
+        std::thread::Builder::new()
+            .name("ui".into())
+            .spawn(move || unsafe {
+                crate::log::set_thread_name("ui");
+                // (Raw mouse input goes from here into the game camera: handled
+                // at once even while the GPU threads, above normal, keep cores
+                // busy. The thread waits for messages otherwise.)
+                {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+                let s = crate::config::settings();
+                {
+                    let mut d = DISPLAY.lock();
+                    d.full = if s.display_mode == DisplayMode::Fullscreen { DisplayMode::Fullscreen } else { DisplayMode::Borderless };
+                    d.exclusive = (s.resolution.map_or(0, |r| r.0), s.resolution.map_or(0, |r| r.1), s.refresh_rate);
+                }
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let class = wide("tlg_window");
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    // (Resource 1, when the executable has an icon.)
+                    hIcon: LoadIconW(hinst, 1 as _),
+                    hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+                    hbrBackground: GetStockObject(BLACK_BRUSH) as HBRUSH,
+                    lpszMenuName: std::ptr::null(),
+                    lpszClassName: class.as_ptr(),
+                    hIconSm: std::ptr::null_mut(),
+                };
+                RegisterClassExW(&wc);
+                let Some(m) = find_monitor(&s.monitor) else {
+                    let _ = tx.send(Err("no monitor found".into()));
+                    return;
+                };
+                let (cw, ch) = windowed_client(&m);
+                let t = wide(&title);
+                // Created hidden at the monitor's work area, sized for its DPI below.
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    t.as_ptr(),
+                    WINDOWED_STYLE,
+                    m.work.left,
+                    m.work.top,
+                    cw,
+                    ch,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    hinst,
+                    std::ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(Err("CreateWindowExW failed".into()));
+                    return;
+                }
+                // Raw mouse input (generic desktop page, mouse usage) for this window.
+                let dev = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+                if RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    crate::warn!("raw mouse input unavailable: mouse look disabled");
+                }
+                let (fw, fh) = frame_for_client(hwnd, cw, ch);
+                let x = m.work.left + ((m.work.right - m.work.left) - fw).max(0) / 2;
+                let y = m.work.top + ((m.work.bottom - m.work.top) - fh).max(0) / 2;
+                SetWindowPos(hwnd, std::ptr::null_mut(), x, y, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
+                DISPLAY.lock().windowed = Some(RECT { left: x, top: y, right: x + fw, bottom: y + fh });
+                crate::info!(
+                    "display: monitor {} ({}x{}, DPI {}), windowed client {cw}x{ch}",
+                    String::from_utf16_lossy(&m.device[..m.device.len() - 1]),
+                    m.rect.right - m.rect.left,
+                    m.rect.bottom - m.rect.top,
+                    GetDpiForWindow(hwnd)
+                );
+                apply_mode(hwnd, s.display_mode);
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetClientRect(hwnd, &mut r);
+                CLIENT_W.store((r.right - r.left).max(1) as u32, Ordering::Relaxed);
+                CLIENT_H.store((r.bottom - r.top).max(1) as u32, Ordering::Relaxed);
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+                let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            })
+            .map_err(|e| format!("ui thread: {e}"))?;
+        let (hwnd, hinstance) = rx.recv().map_err(|e| format!("ui thread died: {e}"))??;
+        WINDOW.set(Window { hwnd, hinstance }).ok();
+        Ok(WINDOW.get().unwrap())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(usize, u64), String>>();
+        let title = title.to_string();
+        std::thread::Builder::new()
+            .name("ui".into())
+            .spawn(move || ui_lx(title, tx))
+            .map_err(|e| format!("ui thread: {e}"))?;
+        let (dpy, xwin) = rx.recv().map_err(|e| format!("ui thread died: {e}"))??;
+        WINDOW.set(Window { dpy, xwin }).ok();
+        Ok(WINDOW.get().unwrap())
+    }
+}
+
+/// The ui thread's X display (Linux): a cached dlopen'd Xlib handle.
+#[cfg(target_os = "linux")]
+fn Xlib_cached() -> Option<x11_dl::xlib::Xlib> {
+    x11_dl::xlib::Xlib::open().ok()
+}
+
+/// The Linux ui thread: owns the X display connection, creates and maps the
+/// window, and pumps events into the shared statics.
+#[cfg(target_os = "linux")]
+fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>>) {
+    use x11_dl::xinput2::XInput2;
+    use x11_dl::xinput2::XI_RawButtonPress;
+    use x11_dl::xinput2::XI_RawButtonRelease;
+    use x11_dl::xinput2::XI_RawButtonPressMask;
+    use x11_dl::xinput2::XI_RawButtonReleaseMask;
+    use x11_dl::xinput2::XI_RawKeyPressMask;
+    use x11_dl::xinput2::XI_RawMotion;
+    use x11_dl::xinput2::XI_RawMotionMask;
+    use x11_dl::xinput2::XIEventMask;
+    use x11_dl::xrandr::Xrandr;
+    use x11_dl::xrandr::RRResourceChangeNotifyMask;
+    use x11_dl::xlib::*;
+
+    crate::log::set_thread_name("ui");
+    // (The Windows ui thread is THREAD_PRIORITY_HIGHEST: the same here, best
+    // effort - raw input is handled at once even while the GPU threads, above
+    // normal, keep cores busy; the thread sleeps when idle.)
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -5) } != 0 {
+        crate::debug!("setpriority(nice -5) failed ({}): the ui thread runs at the default priority", crate::os::last_error());
+    }
+
+    let x = match Xlib::open() {
+        Ok(x) => x,
+        Err(e) => {
+            let _ = tx.send(Err(format!("opening Xlib: {e}")));
+            return;
+        }
+    };
+    unsafe { (x.XInitThreads) () };
+    // Raw mouse via XInput2 (relative counts, no pointer acceleration).
+    let xi2 = match XInput2::open() {
+        Ok(xi2) => Some(xi2),
+        Err(_) => {
+            crate::warn!("XInput2 unavailable: relative mouse motion is disabled");
+            None
+        }
+    };
+    let d = unsafe { (x.XOpenDisplay) (std::ptr::null()) };
+    if d.is_null() {
+        let _ = tx.send(Err(
+            "cannot open the X display (is DISPLAY set and an X or Wayland session running?)".into(),
+        ));
+        return;
+    }
+    unsafe {
+        (x.XSetErrorHandler) (Some(x_err_handler));
+    }
+    let root = unsafe { (x.XDefaultRootWindow) (d) };
+    let scr = unsafe { (x.XDefaultScreen) (d) };
+    let bg = unsafe { (x.XBlackPixel) (d, scr) };
+
+    let s = crate::config::settings();
+    {
+        let mut d = DISPLAY.lock();
+        d.full = if s.display_mode == DisplayMode::Fullscreen { DisplayMode::Fullscreen } else { DisplayMode::Borderless };
+        d.exclusive = (s.resolution.map_or(0, |r| r.0), s.resolution.map_or(0, |r| r.1), s.refresh_rate);
+    }
+
+    // A blank cursor, so the game's crosshair is what the player sees.
+    let bmp = [0u8]; // all-zero bitmap: a blank (invisible) cursor
+    let blank = unsafe { (x.XCreateBitmapFromData) (d, root, bmp.as_ptr() as *const i8, 1, 1) };
+    let cursor = if blank != 0 {
+        unsafe { (x.XCreatePixmapCursor) (d, blank, blank, std::ptr::null_mut(), std::ptr::null_mut(), 0, 0) }
+    } else {
+        0
+    };
+    let depth = unsafe { (x.XDefaultDepth) (d, scr) };
+    let visual = unsafe { (x.XDefaultVisual) (d, scr) };
+    let mut wa = XSetWindowAttributes {
+        background_pixmap: 0,
+        background_pixel: bg,
+        border_pixmap: 0,
+        border_pixel: bg,
+        bit_gravity: 0,
+        win_gravity: 0,
+        backing_store: 0,
+        backing_planes: 0,
+        backing_pixel: 0,
+        save_under: 0,
+        event_mask: (KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask | StructureNotifyMask | FocusChangeMask) as libc::c_long,
+        do_not_propagate_mask: 0,
+        override_redirect: 0,
+        colormap: unsafe { (x.XDefaultColormap) (d, scr) },
+        cursor: if cursor != 0 { cursor } else { CursorShape as _ },
+    };
+    let w = unsafe { (x.XCreateWindow) (d, root, 0, 0, 1, 1, 0, depth, InputOutput as _, visual, CWBackPixel | CWColormap | CWEventMask, &mut wa) };
+    if w == 0 {
+        let _ = tx.send(Err("XCreateWindow failed".into()));
+        return;
+    }
+    if let Ok(c) = std::ffi::CString::new(title.clone()) {
+        unsafe { (x.XStoreName) (d, w, c.as_ptr()) };
+    }
+    {
+        let mut hints = unsafe { std::mem::zeroed::<XWMHints>() };
+        hints.flags = StateHint;
+        hints.input = 1;
+        hints.initial_state = 1; // XNormalState (not in x11-dl)
+        unsafe { (x.XSetWMHints) (d, w, &mut hints) };
+        // Close from the WM: the button sends WM_DELETE_WINDOW (not XKillClient).
+        let wm_delete = unsafe { (x.XInternAtom) (d, c"WM_DELETE_WINDOW".as_ptr(), 0) };
+        let mut proto = [wm_delete];
+        unsafe { (x.XSetWMProtocols) (d, w, proto.as_mut_ptr(), 1) };
+        if cursor != 0 {
+            unsafe { (x.XDefineCursor) (d, w, cursor) };
+        }
+    }
+    unsafe { (x.XSelectInput) (d, w, KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask | StructureNotifyMask | FocusChangeMask) };
+    // XInput2 raw events on the window (deviceid 0 = all devices, the
+    // generic desktop mouse/keyboard). The event base is the extension's
+    // first-event code (XInitExtension), carried in the cookie's `extension`
+    // field for the GenericEvent it produces.
+    let xi_first = xi2.as_ref().map(|_| {
+        let base = unsafe { (x.XInitExtension) (d, c"XI".as_ptr()) };
+        if base.is_null() {
+            None
+        } else {
+            Some(unsafe { &*base }.major_opcode)
+        }
+    });
+    let mut xi2 = xi2;
+    let mut xi_base: i32 = 0;
+    match xi_first {
+        Some(Some(b)) => {
+            xi_base = b;
+            // One 32-bit word of event masks (XI_Raw* need the upper bits).
+            let mut mask = [0u8; 4];
+            mask.copy_from_slice(
+                &((XI_RawMotionMask | XI_RawButtonPressMask | XI_RawButtonReleaseMask | XI_RawKeyPressMask) as u32).to_ne_bytes(),
             );
-            if hwnd.is_null() {
-                let _ = tx.send(Err("CreateWindowExW failed".into()));
-                return;
+            let mut em = XIEventMask { deviceid: 0, mask_len: 1, mask: mask.as_mut_ptr() };
+            if let Some(xi2h) = &xi2 {
+                let r = unsafe { (xi2h.XISelectEvents) (d, w, &mut em, 1) };
+                if r != 0 {
+                    crate::warn!("XInput2: XISelectEvents failed ({r}): relative mouse motion is disabled");
+                }
             }
-            // Raw mouse input (generic desktop page, mouse usage) for this window.
-            let dev = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
-            if RegisterRawInputDevices(&dev, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0 {
-                crate::warn!("raw mouse input unavailable: mouse look disabled");
+        }
+        _ => {
+            // (No XI extension, or the libXi open above failed.)
+            if xi_first == None && xi2.is_some() {
+                crate::warn!("XInput2 unavailable (no XI extension): relative mouse motion is disabled");
             }
-            let (fw, fh) = frame_for_client(hwnd, cw, ch);
-            let x = m.work.left + ((m.work.right - m.work.left) - fw).max(0) / 2;
-            let y = m.work.top + ((m.work.bottom - m.work.top) - fh).max(0) / 2;
-            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, fw, fh, SWP_NOZORDER | SWP_NOACTIVATE);
-            DISPLAY.lock().windowed = Some(RECT { left: x, top: y, right: x + fw, bottom: y + fh });
-            crate::info!(
-                "display: monitor {} ({}x{}, DPI {}), windowed client {cw}x{ch}",
-                String::from_utf16_lossy(&m.device[..m.device.len() - 1]),
-                m.rect.right - m.rect.left,
-                m.rect.bottom - m.rect.top,
-                GetDpiForWindow(hwnd)
-            );
-            apply_mode(hwnd, s.display_mode);
-            let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            GetClientRect(hwnd, &mut r);
-            CLIENT_W.store((r.right - r.left).max(1) as u32, Ordering::Relaxed);
-            CLIENT_H.store((r.bottom - r.top).max(1) as u32, Ordering::Relaxed);
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            let _ = tx.send(Ok((hwnd as isize, hinst as isize)));
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            xi2 = None;
+        }
+    }
+    // Xrandr: display changes refit the full-screen window (base = the
+    // extension's first-event code).
+    let rr = Xrandr::open().ok();
+    let rr_first = rr.as_ref().map(|_| {
+        let base = unsafe { (x.XInitExtension) (d, c"RANDR".as_ptr()) };
+        if base.is_null() {
+            None
+        } else {
+            Some(unsafe { &*base }.major_opcode)
+        }
+    });
+    let mut rr_base: i32 = 0;
+    match rr_first {
+        Some(Some(b)) => {
+            rr_base = b;
+            if let Some(rrh) = &rr {
+                unsafe { (rrh.XRRSelectInput) (d, w, RRResourceChangeNotifyMask as _) };
             }
-        })
-        .map_err(|e| format!("ui thread: {e}"))?;
-    let (hwnd, hinstance) = rx.recv().map_err(|e| format!("ui thread died: {e}"))??;
-    WINDOW.set(Window { hwnd, hinstance }).ok();
-    Ok(WINDOW.get().unwrap())
+        }
+        _ => {}
+    }
+
+    // Window placement per the settings. (The Linux fullscreen is borderless
+    // at the desktop resolution - no Xrandr mode switch here.)
+    let (rw, rh) = {
+        let root = unsafe { (x.XDefaultRootWindow) (d) };
+        let mut wa = unsafe { std::mem::zeroed::<XWindowAttributes>() };
+        unsafe { (x.XGetWindowAttributes) (d, root, &mut wa) };
+        (wa.width, wa.height)
+    };
+    match s.display_mode {
+        DisplayMode::Windowed => {
+            let (cw, ch) = {
+                let (rw, rh) = (rw as u32, rh as u32);
+                let (w, h) = tlg_config::settings::window_size(crate::config::settings(), (rw, rh));
+                (w as i32, h as i32)
+            };
+            let px = ((rw - cw).max(0)) / 2;
+            let py = ((rh - ch).max(0)) / 2;
+            unsafe { (x.XMoveResizeWindow) (d, w, px, py, cw as _, ch as _) };
+            DISPLAY.lock().windowed = Some((px, py, cw, ch));
+            crate::info!("display: windowed client {cw}x{ch} at ({px},{py}) on a {rw}x{rh} root");
+            unsafe {
+                (x.XMapWindow) (d, w);
+                (x.XRaiseWindow) (d, w);
+            }
+        }
+        _ => {
+            unsafe {
+                (x.XMoveResizeWindow) (d, w, 0, 0, rw as _, rh as _);
+                (x.XMapWindow) (d, w);
+                (x.XRaiseWindow) (d, w);
+            }
+            if s.display_mode == DisplayMode::Fullscreen {
+                crate::info!("display: fullscreen on Linux is borderless at the desktop resolution ({rw}x{rh}; no Xrandr mode switch)");
+            }
+            net_wm_state(d, w, true);
+            DISPLAY.lock().mode = s.display_mode;
+            crate::info!("display: {s:?}");
+            RESIZED.store(true, Ordering::SeqCst);
+        }
+    }
+    unsafe { (x.XFlush) (d) };
+    {
+        let mut wa = unsafe { std::mem::zeroed::<XWindowAttributes>() };
+        unsafe { (x.XGetWindowAttributes) (d, w, &mut wa) };
+        CLIENT_W.store(wa.width.max(1) as u32, Ordering::Relaxed);
+        CLIENT_H.store(wa.height.max(1) as u32, Ordering::Relaxed);
+    }
+    let _ = tx.send(Ok((d as *const _ as usize, w)));
+
+    // Event loop. (The thread owns the display connection; XInitThreads was
+    // called above, so other threads may use Xlib too.)
+    let mut ev = std::mem::MaybeUninit::<XEvent>::uninit();
+    let ev_ptr = ev.as_mut_ptr();
+    'outer: while !CLOSED.load(Ordering::SeqCst) {
+        // Display-mode requests from other threads.
+        match MODE_REQ.swap(4, Ordering::SeqCst) {
+            0 => {
+                let (was, full) = {
+                    let d = DISPLAY.lock();
+                    (d.mode, d.full)
+                };
+                let next = if was == DisplayMode::Windowed { full } else { DisplayMode::Windowed };
+                apply_mode_lx(d, w, next);
+                crate::config::persist("display_mode", mode_name(next));
+            }
+            1 => {
+                apply_mode_lx(d, w, DisplayMode::Windowed);
+                crate::config::persist("display_mode", "windowed");
+            }
+            2 => {
+                apply_mode_lx(d, w, DisplayMode::Borderless);
+                crate::config::persist("display_mode", "borderless");
+            }
+            3 => {
+                apply_mode_lx(d, w, DisplayMode::Fullscreen);
+                crate::config::persist("display_mode", "fullscreen");
+            }
+            _ => {}
+        }
+        // The server closed (X killed, logout): stop pumping.
+        let n = unsafe { (x.XPending) (d) };
+        if n < 0 {
+            break 'outer;
+        }
+        if n == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        unsafe { (x.XNextEvent) (d, ev_ptr) };
+        let ev = unsafe { ev.assume_init() };
+        match unsafe { ev.type_ } {
+            KeyPress | KeyRelease => {
+                let k = unsafe { ev.key };
+                let down = unsafe { ev.type_ } == KeyPress;
+                handle_key_lx(d, w, k, down);
+            }
+            ButtonPress | ButtonRelease => {
+                let b = unsafe { ev.button };
+                let down = unsafe { ev.type_ } == ButtonPress;
+                let button = b.button as u32;
+                if button == 4 || button == 5 {
+                    // Wheel: one notch per detent.
+                    WHEEL.fetch_add(if button == 5 { 1 } else { -1 }, Ordering::Relaxed);
+                } else if (1..=5).contains(&button) {
+                    let bit = 1u32 << (button - 1);
+                    if down {
+                        MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+                    } else {
+                        MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+                    }
+                    // The first click captures the mouse; it is not a game
+                    // input (the Windows code swallows it too).
+                    if down && !CAPTURED.load(Ordering::Relaxed) && crate::input::mouse_capture_enabled() {
+                        capture_lx(d, w);
+                        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
+            ConfigureNotify => {
+                let c = unsafe { ev.configure };
+                if c.width > 0 && c.height > 0 {
+                    CLIENT_W.store(c.width as u32, Ordering::Relaxed);
+                    CLIENT_H.store(c.height as u32, Ordering::Relaxed);
+                    RESIZED.store(true, Ordering::SeqCst);
+                }
+            }
+            ClientMessage => {
+                let m = unsafe { ev.client_message };
+                let wm_delete = unsafe { (x.XInternAtom) (d, c"WM_DELETE_WINDOW".as_ptr(), 0) };
+                if m.message_type == wm_delete {
+                    CLOSED.store(true, Ordering::SeqCst);
+                }
+            }
+            FocusOut => {
+                // Losing focus frees the mouse and the pressed keys.
+                release_lx(d);
+                clear_input();
+            }
+            FocusIn => {
+                // (Focus regained; the release key still frees the mouse.)
+            }
+            MapNotify => {
+                let mut wa = unsafe { std::mem::zeroed::<XWindowAttributes>() };
+                unsafe { (x.XGetWindowAttributes) (d, w, &mut wa) };
+                CLIENT_W.store(wa.width.max(1) as u32, Ordering::Relaxed);
+                CLIENT_H.store(wa.height.max(1) as u32, Ordering::Relaxed);
+                RESIZED.store(true, Ordering::SeqCst);
+            }
+            GenericEvent => {
+                let mut cookie = unsafe { ev.generic_event_cookie };
+                if unsafe { (x.XGetEventData) (d, &mut cookie) } == 0 {
+                    continue;
+                }
+                let base = cookie.extension;
+                if base == xi_base && base != 0 {
+                    // XInput2 raw event (relative motion, buttons).
+                    let raw = cookie.data as *const x11_dl::xinput2::XIRawEvent;
+                    if !raw.is_null() {
+                        let raw = unsafe { &*raw };
+                        match raw.evtype {
+                            XI_RawMotion => {
+                                if CAPTURED.load(Ordering::Relaxed) {
+                                    let v = raw.valuators.values;
+                                    let dx = unsafe { v.read() } as i64;
+                                    let dy = unsafe { v.add(1).read() } as i64;
+                                    // (Into the game camera at once -
+                                    // `input::mouse_motion` - or kept for
+                                    // the pad read.)
+                                    if !crate::input::mouse_motion(dx, dy) {
+                                        MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+                                        MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            XI_RawButtonPress => {
+                                let b = raw.detail as u32;
+                                if b == 4 {
+                                    WHEEL.fetch_add(-1, Ordering::Relaxed);
+                                } else if b == 5 {
+                                    WHEEL.fetch_add(1, Ordering::Relaxed);
+                                } else if (1..=5).contains(&b) {
+                                    MOUSE_BUTTONS.fetch_or(1u32 << (b - 1), Ordering::Relaxed);
+                                }
+                            }
+                            XI_RawButtonRelease => {
+                                let b = raw.detail as u32;
+                                if (1..=5).contains(&b) {
+                                    MOUSE_BUTTONS.fetch_and(!(1u32 << (b - 1)), Ordering::Relaxed);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if base == rr_base && base != 0 {
+                    // Xrandr resource change (display configuration
+                    // changed): refit the full-screen window, like
+                    // Windows' WM_DISPLAYCHANGE.
+                    if DISPLAY.lock().mode != DisplayMode::Windowed {
+                        let root = unsafe { (x.XDefaultRootWindow) (d) };
+                        let mut wa = unsafe { std::mem::zeroed::<XWindowAttributes>() };
+                        unsafe { (x.XGetWindowAttributes) (d, root, &mut wa) };
+                        unsafe { (x.XMoveResizeWindow) (d, w, 0, 0, wa.width as _, wa.height as _) };
+                        CLIENT_W.store(wa.width as u32, Ordering::Relaxed);
+                        CLIENT_H.store(wa.height as u32, Ordering::Relaxed);
+                        RESIZED.store(true, Ordering::SeqCst);
+                    }
+                }
+                // (Other extensions' events are not ours; the cookie was
+                // consumed.)
+                unsafe { (x.XFreeEventData) (d, &mut cookie) };
+            }
+            // (Expose, motion, window management messages: not needed for
+            // the game input; the WM handles them.)
+            _ => {}
+        }
+    }
+    CLOSED.store(true, Ordering::SeqCst);
+    unsafe {
+        (x.XUngrabPointer) (d, CurrentTime);
+        (x.XCloseDisplay) (d);
+    }
+}
+
+/// X error handler (Linux): the errors are normal (a destroyed window, a bad
+/// grab); keep going - a dead server is seen through XPending.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn x_err_handler(_d: *mut x11_dl::xlib::Display, _e: *mut x11_dl::xlib::XErrorEvent) -> i32 {
+    0
+}
+
+/// Records a key event (Linux): the keysym -> VK state, the release key
+/// freeing the mouse, Alt+Enter/F11 switching the display mode.
+#[cfg(target_os = "linux")]
+fn handle_key_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, k: x11_dl::xlib::XKeyEvent, down: bool) {
+    use x11_dl::xlib::*;
+    let x = match Xlib::open() {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    let ks = unsafe { (x.XKeycodeToKeysym) (d, k.keycode as u8, 0) };
+    let Some(vk) = crate::os::linux::keymap::vk_from_keysym(ks as u64) else {
+        // (A keysym with no Windows key (dead keys, multi_key...): not game
+        // input on this layout.)
+        return;
+    };
+    if down {
+        // Auto-repeat: a press of a key already down is a repeat (the
+        // Windows code ignores the repeat flag the same way).
+        if KEYS[vk as usize].load(Ordering::Relaxed) {
+            return;
+        }
+        // (Alt = Mod1; Super/Meta are not Alt on Windows, so the game sees a
+        // plain key unless it is the Alt side.)
+        let alt = k.state & (Mod1Mask as u32) != 0;
+        if vk as u32 == RELEASE_KEY.load(Ordering::Relaxed) && CAPTURED.load(Ordering::Relaxed) {
+            release_lx(d);
+            return;
+        }
+        // Alt+Enter and F11 switch the display mode (not game input).
+        if (vk == 0x0D && alt) || vk == 0x7A {
+            let (was, full) = {
+                let d = DISPLAY.lock();
+                (d.mode, d.full)
+            };
+            let next = if was == DisplayMode::Windowed { full } else { DisplayMode::Windowed };
+            apply_mode_lx(d, w, next);
+            crate::config::persist("display_mode", mode_name(next));
+            return;
+        }
+        // Alt+F4 still closes the window.
+        if vk == 0x73 && alt {
+            let wm_delete = unsafe { (x.XInternAtom) (d, c"WM_DELETE_WINDOW".as_ptr(), 0) };
+            let mut m = unsafe { std::mem::zeroed::<XClientMessageEvent>() };
+            m.type_ = ClientMessage;
+            m.display = d;
+            m.window = w;
+            m.message_type = wm_delete;
+            m.format = 32;
+            unsafe { (x.XSendEvent) (d, w, 0, SubstructureNotifyMask, std::ptr::addr_of_mut!(m) as *mut _) };
+            return;
+        }
+    }
+    store_key(vk, down);
+}
+
+/// Asks the WM to set/unset _NET_WM_STATE_FULLSCREEN (client message to the
+/// root window).
+#[cfg(target_os = "linux")]
+fn net_wm_state(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, full: bool) {
+    use x11_dl::xlib::*;
+    let x = match Xlib::open() {
+        Ok(x) => x,
+        Err(_) => return,
+    };
+    let root = unsafe { (x.XDefaultRootWindow) (d) };
+    let net_wm_state = unsafe { (x.XInternAtom) (d, c"_NET_WM_STATE".as_ptr(), 0) };
+    let state = unsafe { (x.XInternAtom) (d, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0) };
+    let mut m = unsafe { std::mem::zeroed::<XClientMessageEvent>() };
+    m.type_ = ClientMessage;
+    m.display = d;
+    m.window = w;
+    m.message_type = net_wm_state;
+    m.format = 32;
+    m.data.set_long(0, state as i64);
+    m.data.set_long(1, if full { 1 } else { 0 }); // _NET_WM_STATE_ADD / REMOVE
+    unsafe { (x.XSendEvent) (d, root, 0, SubstructureNotifyMask | SubstructureRedirectMask, std::ptr::addr_of_mut!(m) as *mut _) };
+}
+
+/// Captures the mouse (Linux): pointer grab to the window (relative motion)
+/// and the input focus to it.
+#[cfg(target_os = "linux")]
+fn capture_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window) {
+    use x11_dl::xlib::*;
+    if CAPTURED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let x = Xlib::open().expect("xlib");
+    unsafe {
+        (x.XGrabPointer) (
+            d,
+            w,
+            1,
+            (SubstructureRedirectMask | SubstructureNotifyMask | FocusChangeMask | KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask) as u32,
+            GrabModeAsync,
+            GrabModeAsync,
+            w,
+            CursorShape as _,
+            CurrentTime,
+        );
+        (x.XGrabKeyboard) (d, w, 1, GrabModeAsync, GrabModeAsync, CurrentTime);
+    }
+    MOUSE_DX.store(0, Ordering::Relaxed);
+    MOUSE_DY.store(0, Ordering::Relaxed);
+}
+
+/// Frees the mouse again (Linux).
+#[cfg(target_os = "linux")]
+fn release_lx(d: *mut x11_dl::xlib::Display) {
+    use x11_dl::xlib::*;
+    if !CAPTURED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let x = Xlib::open().expect("xlib");
+    unsafe {
+        (x.XUngrabPointer) (d, CurrentTime);
+        (x.XUngrabKeyboard) (d, CurrentTime);
+    }
+    MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+}
+
+/// Puts the window into `mode` (Linux ui thread): windowed centered on the
+/// root, borderless/fullscreen the root area (fullscreen via the WM's
+/// _NET_WM_STATE_FULLSCREEN; no Xrandr mode switch).
+#[cfg(target_os = "linux")]
+fn apply_mode_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, mode: DisplayMode) {
+    use x11_dl::xlib::*;
+    let was = DISPLAY.lock().mode;
+    let x = Xlib::open().expect("xlib");
+    unsafe {
+        if was == DisplayMode::Windowed && mode != DisplayMode::Windowed {
+            let mut wa = std::mem::zeroed::<XWindowAttributes>();
+            (x.XGetWindowAttributes) (d, w, &mut wa);
+            DISPLAY.lock().windowed = Some((wa.x, wa.y, wa.width, wa.height));
+        }
+        match mode {
+            DisplayMode::Windowed => {
+                net_wm_state(d, w, false);
+                let (cw, ch) = match DISPLAY.lock().windowed {
+                    Some((_, _, w, h)) if w >= 320 && h >= 180 => (w, h),
+                    _ => {
+                        let root = (x.XDefaultRootWindow) (d);
+                        let mut wa = std::mem::zeroed::<XWindowAttributes>();
+                        (x.XGetWindowAttributes) (d, root, &mut wa);
+                        let (w, h) = tlg_config::settings::window_size(crate::config::settings(), (wa.width as u32, wa.height as u32));
+                        (w as i32, h as i32)
+                    }
+                };
+                let root = (x.XDefaultRootWindow) (d);
+                let mut wa = std::mem::zeroed::<XWindowAttributes>();
+                (x.XGetWindowAttributes) (d, root, &mut wa);
+                let px = ((wa.width - cw).max(0)) / 2;
+                let py = ((wa.height - ch).max(0)) / 2;
+                (x.XMoveResizeWindow) (d, w, px, py, cw as _, ch as _);
+                (x.XMapWindow) (d, w);
+                (x.XRaiseWindow) (d, w);
+                crate::config::persist("window_width", &cw.to_string());
+                crate::config::persist("window_height", &ch.to_string());
+            }
+            DisplayMode::Borderless | DisplayMode::Fullscreen => {
+                let root = (x.XDefaultRootWindow) (d);
+                let mut wa = std::mem::zeroed::<XWindowAttributes>();
+                (x.XGetWindowAttributes) (d, root, &mut wa);
+                (x.XMoveResizeWindow) (d, w, 0, 0, wa.width as _, wa.height as _);
+                (x.XMapWindow) (d, w);
+                (x.XRaiseWindow) (d, w);
+                net_wm_state(d, w, mode == DisplayMode::Fullscreen);
+                if mode == DisplayMode::Fullscreen {
+                    crate::info!("display: fullscreen on Linux is borderless at the desktop resolution ({:?}x{:?}; no Xrandr mode switch)", wa.width, wa.height);
+                }
+            }
+        }
+    }
+    crate::info!("display: {mode:?}");
+    RESIZED.store(true, Ordering::SeqCst);
 }

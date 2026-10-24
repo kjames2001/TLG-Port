@@ -28,7 +28,10 @@ pub struct Ctx {
     pub mem_props: vk::PhysicalDeviceMemoryProperties,
     pub limits: vk::PhysicalDeviceLimits,
     pub surface_i: ash::khr::surface::Instance,
+    #[cfg(windows)]
     pub win32_i: ash::khr::win32_surface::Instance,
+    #[cfg(target_os = "linux")]
+    pub xlib_i: ash::khr::xlib_surface::Instance,
     pub swapchain_d: ash::khr::swapchain::Device,
     pub push_desc: ash::khr::push_descriptor::Device,
     /// VK_EXT_external_memory_host (zero-copy access to guest memory).
@@ -180,7 +183,11 @@ pub fn init() -> Result<(), String> {
             crate::warn!("TLG_VK_VALIDATION set but the Khronos validation layer is not installed");
         }
         let layers: Vec<*const c_char> = if validation { vec![validation_name.as_ptr()] } else { vec![] };
-        let mut exts = vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
+        let mut exts: Vec<*const c_char> = vec![ash::khr::surface::NAME.as_ptr()];
+        #[cfg(windows)]
+        exts.push(ash::khr::win32_surface::NAME.as_ptr());
+        #[cfg(target_os = "linux")]
+        exts.push(ash::khr::xlib_surface::NAME.as_ptr());
         if validation {
             exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
@@ -418,7 +425,10 @@ pub fn init() -> Result<(), String> {
         let mem_props = instance.get_physical_device_memory_properties(pdev);
         let ctx = Ctx {
             surface_i: ash::khr::surface::Instance::new(&entry, &instance),
+            #[cfg(windows)]
             win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
+            #[cfg(target_os = "linux")]
+            xlib_i: ash::khr::xlib_surface::Instance::new(&entry, &instance),
             swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
             push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
             // Imported guest memory (zero-copy) is opt-in (TLG_ZERO_COPY=1): with it the

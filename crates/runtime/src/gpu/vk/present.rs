@@ -148,8 +148,19 @@ pub fn init(title: &str) -> Result<(), String> {
     let w = window::create(title)?;
     let c = ctx();
     unsafe {
-        let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd);
-        let surface = c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?;
+        #[cfg(windows)]
+        let surface = {
+            let sci = vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd);
+            c.win32_i.create_win32_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?
+        };
+        #[cfg(target_os = "linux")]
+        let surface = {
+            use std::ffi::c_void;
+            let sci = vk::XlibSurfaceCreateInfoKHR::default()
+                .dpy(w.dpy as *mut c_void as *mut vk::Display)
+                .window(w.xwin);
+            c.xlib_i.create_xlib_surface(&sci, None).map_err(|e| format!("create surface: {e}"))?
+        };
         let supported = c.surface_i.get_physical_device_surface_support(c.pdev, c.queue_family, surface).unwrap_or(false);
         if !supported {
             return Err("queue family cannot present".into());
