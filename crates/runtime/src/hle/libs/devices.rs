@@ -8,6 +8,7 @@ use crate::hle::Registry;
 use crate::{fixed, reg, sysv};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::XboxController::{XInputSetState, XINPUT_VIBRATION};
 
 // ---------------------------------------------------------------------------
@@ -204,8 +205,13 @@ sysv! {
     }
     fn scePadSetVibration(h: i32, param: *const u8) -> i32 {
         if !param.is_null() {
-            let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: (*param as u16) * 257, wRightMotorSpeed: (*param.add(1) as u16) * 257 };
-            XInputSetState(0, &mut v);
+            #[cfg(windows)]
+            {
+                let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: (*param as u16) * 257, wRightMotorSpeed: (*param.add(1) as u16) * 257 };
+                XInputSetState(0, &mut v);
+            }
+            #[cfg(target_os = "linux")]
+            crate::os::linux::evdev::set_state(*param as u8, *param.add(1) as u8);
         }
         0
     }

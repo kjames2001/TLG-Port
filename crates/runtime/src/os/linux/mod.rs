@@ -1,6 +1,8 @@
 //! Linux implementation of the host OS layer (see `os/mod.rs`, PLAN.md).
 
 pub mod context;
+pub mod evdev;
+pub mod hidraw;
 pub mod keymap;
 pub mod signals;
 pub mod teb;

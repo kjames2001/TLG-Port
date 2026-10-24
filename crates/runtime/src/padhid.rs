@@ -104,7 +104,7 @@ pub fn parse(model: Model, usb: bool, report: &[u8]) -> Option<HidState> {
     }
 }
 
-static LATEST: parking_lot::Mutex<Option<(HidState, std::time::Instant)>> = parking_lot::Mutex::new(None);
+pub(crate) static LATEST: parking_lot::Mutex<Option<(HidState, std::time::Instant)>> = parking_lot::Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// The connected controller's latest state (reported within the last 0.5 s).
@@ -117,11 +117,19 @@ pub fn state() -> Option<HidState> {
 
 fn reader() {
     crate::log::set_thread_name("hid-pad");
+    #[cfg(windows)]
+    let open_first = win::open_first;
+    #[cfg(target_os = "linux")]
+    let open_first = crate::os::linux::hidraw::open_first;
+    #[cfg(windows)]
+    let read_loop = win::read_loop;
+    #[cfg(target_os = "linux")]
+    let read_loop = crate::os::linux::hidraw::read_loop;
     loop {
-        match unsafe { win::open_first() } {
+        match unsafe { (open_first)() } {
             Some(dev) => {
                 crate::info!("controller: {:?} over {} (HID {:04x}:{:04x})", dev.model, if dev.usb { "USB" } else { "Bluetooth" }, SONY, dev.pid);
-                unsafe { win::read_loop(&dev) };
+                unsafe { (read_loop)(&dev) };
                 crate::info!("controller: {:?} disconnected", dev.model);
                 *LATEST.lock() = None;
             }
@@ -130,7 +138,8 @@ fn reader() {
     }
 }
 
-mod win {
+#[cfg(windows)]
+pub(crate) mod win {
     use super::{HidState, LATEST, Model};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,

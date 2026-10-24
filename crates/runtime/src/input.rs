@@ -36,7 +36,10 @@ pub use tlg_config::bindings::{
     BTN_CIRCLE, BTN_CROSS, BTN_DOWN, BTN_L1, BTN_L2, BTN_L3, BTN_LEFT, BTN_OPTIONS, BTN_R1, BTN_R2, BTN_R3, BTN_RIGHT, BTN_SQUARE, BTN_TOUCHPAD, BTN_TRIANGLE, BTN_UP,
 };
 use tlg_config::bindings::{Bindings, Control, Input, Stick};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+#[cfg(target_os = "linux")]
+use crate::os::linux::evdev::XINPUT_STATE;
 
 /// Pad state in DS4 terms (sticks 0..255, centre 0x80; y grows downwards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,13 +238,20 @@ fn scripted(st: &mut PadState, flip: u64) {
 }
 
 pub fn xinput_state() -> Option<XINPUT_STATE> {
-    for i in 0..4 {
-        let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
-        if unsafe { XInputGetState(i, &mut s) } == 0 {
-            return Some(s);
+    #[cfg(windows)]
+    {
+        for i in 0..4 {
+            let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+            if unsafe { XInputGetState(i, &mut s) } == 0 {
+                return Some(s);
+            }
         }
+        None
     }
-    None
+    #[cfg(target_os = "linux")]
+    {
+        crate::os::linux::evdev::state()
+    }
 }
 
 fn axis(v: i16, invert: bool) -> u8 {
