@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.7.1
+
+- Fixed the lighting "breaking" in some places (GitHub issue #3): after the
+  statue bridge, in courtyards and halls, and by the railing after the first
+  eye window, the picture could turn bright and washed out with no shadows,
+  and come and go with a few steps. The game keeps the sun's shadows in four
+  layers; the port mixed them up, so some areas got sunlight where the PS4
+  has shade. They now look as on the PS4 (dim halls, torch-lit stairs).
+- HDR monitors (GitHub issue #5): with Windows HDR on, the game now sends a
+  real HDR picture instead of one that Windows shows dim and grey. The
+  launcher's Display page has an HDR output setting: how bright white is
+  (200 nits by default, 100-400, or as bright as Windows' SDR content), or
+  Off. Also there, experimental: "The game's own HDR" - the PS4 game's HDR
+  mode, as a PS4 with HDR shows it; the game's Options > Screen then says
+  "HDR is currently enabled" and its brightness slider sets the brightness.
+
+## 0.7.0
+
+- Fixed the lighting being far too bright in bright places (GitHub issue
+  #3): skies and sunlit areas washed out to white - the first outdoor
+  areas, the mirror chamber, the Falling Bridge courtyard, the Large Tower,
+  the Column Corridor, the condor's arena and more. The game measures how
+  bright each frame is on the graphics card and reads that back to set its
+  exposure (its eye adaptation) and bloom; the port never handed the
+  measurement back, so the game always saw a black frame and turned both up
+  to the maximum. Exposure now follows the scene as on the PS4: bright
+  places are no longer washed out, and some dark places come out brighter.
+- The European release (CUSA03745) works too: the game's program is the
+  same in every region. The launcher recognizes its folders, also one with
+  the update already merged in.
+- Languages: the launcher lists the languages your game files carry - the
+  US release's English, Spanish, French and Portuguese, or a European
+  release's. The game's program also has Japanese, Korean, Chinese and more,
+  for copies that carry them.
+- Fixed a rare hang when the game starts in a window: now and then it
+  stopped before the title screen.
+
 ## 0.6.1
 
 - Fixed colors and effects that were drawn wrong or not at all: Trico's
