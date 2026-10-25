@@ -237,23 +237,31 @@ pub fn reserve_guest_range() -> Result<(), String> {
     Ok(())
 }
 
-/// (Linux: no MEM_WRITE_WATCH in the kernel; the renderer's hashing fallback
-/// covers it, and `WRITE_WATCH` stays false.)
+/// (Linux: write watching via a user-mode userfaultfd in async
+/// write-protect mode plus `PAGEMAP_SCAN`; `crate::os::writewatch`.)
 #[cfg(target_os = "linux")]
 pub fn reserve_guest_range() -> Result<(), String> {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    if std::env::var("TLG_WRITE_WATCH").map(|v| v != "0").unwrap_or(true) {
-        ONCE.call_once(|| {
-            crate::info!("write watching is not available on Linux (no MEM_WRITE_WATCH); textures are validated by hashing");
-        });
-    }
+    let ww = std::env::var("TLG_WRITE_WATCH").map(|v| v != "0").unwrap_or(true);
     if crate::os::vm::reserve(GUEST_BASE, (GUEST_END - GUEST_BASE) as usize).is_err() {
         let e = crate::os::last_error();
         return Err(format!("reserving guest range failed (error {e}); occupied: {}", occupied(GUEST_BASE, GUEST_END)));
     }
-    crate::os::vm::reserve(LOW_BASE, (LOW_END - LOW_BASE) as usize).map_err(|e| {
-        format!("reserving the module window {LOW_BASE:#x}-{LOW_END:#x} failed (error {e}): {}", occupied(LOW_BASE, LOW_END))
-    })
+    if let Err(e) = crate::os::vm::reserve(LOW_BASE, (LOW_END - LOW_BASE) as usize) {
+        return Err(format!("reserving the module window {LOW_BASE:#x}-{LOW_END:#x} failed (error {e}): {}", occupied(LOW_BASE, LOW_END)));
+    }
+    if ww {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            crate::os::writewatch::init(&[(GUEST_BASE, GUEST_END), (LOW_BASE, LOW_END)]);
+            if crate::os::writewatch::available() {
+                WRITE_WATCH.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::info!("write watching is on (userfaultfd async write-protect + PAGEMAP_SCAN)");
+            } else {
+                crate::warn!("write watching is off (userfaultfd unavailable); textures are validated by hashing");
+            }
+        });
+    }
+    Ok(())
 }
 
 /// What occupies [lo, hi) (diagnostics for a failed reservation).
@@ -384,9 +392,33 @@ pub fn harvest_writes(addr: u64, len: u64, buf: &mut Vec<usize>, out: &mut Vec<u
     }
     #[cfg(target_os = "linux")]
     {
-        // (No write watching on Linux: the callers' hashing fallback covers
-        // the range.)
-        false
+        let _ = buf; // (The Windows scratch pointer buffer; the Linux scan reports u64 pages directly into `out`.)
+        let _ww = (crate::tune::get(crate::tune::WW_FILTER) == 0).then(|| WRITE_WATCH_LOCK.lock());
+        let forgetting = FORGETTING.lock();
+        let lo = addr & !0xFFF;
+        let hi = (addr + len.max(1) + 0xFFF) & !0xFFF;
+        let cap = ((hi - lo) >> 12) as usize;
+        HARVESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HARVEST_PAGES.fetch_add(cap as u64, std::sync::atomic::Ordering::Relaxed);
+        // (scan_and_reset appends the page addresses it reports.)
+        let mut pages: Vec<u64> = Vec::new();
+        let ok = {
+            let _h = HARVEST_LOCK.lock();
+            let t0 = std::time::Instant::now();
+            let ok = crate::os::writewatch::scan_and_reset(lo, hi, &mut pages);
+            HARVEST_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            ok
+        };
+        if !ok {
+            return false;
+        }
+        if forgetting.is_empty() {
+            out.extend(pages);
+        } else {
+            // (Host writes being forgotten: whole pages inside such a range.)
+            out.extend(pages.into_iter().filter(|&p| !forgetting.iter().any(|&(a, b)| p >= a && p + 0x1000 <= b)));
+        }
+        true
     }
 }
 
@@ -401,6 +433,11 @@ pub fn reset_write_watch(addr: u64, len: u64) {
     unsafe {
         ResetWriteWatch(lo as _, (hi - lo) as usize);
     }
+    // (No HARVEST_LOCK here, as on Windows: callers that need the copy and
+    // the reset atomic for harvests already hold it - lazywb's readback - and
+    // the lock is not reentrant.)
+    #[cfg(target_os = "linux")]
+    crate::os::writewatch::reset_range(lo, hi);
 }
 
 /// Bytes of the last commit Windows refused for lack of memory (its commit
@@ -436,7 +473,15 @@ fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
         if refuse != 0 && size >= refuse {
             return false;
         }
-        crate::os::vm::commit(addr, size as usize, crate::os::vm::host_prot(prot))
+        if crate::os::vm::commit(addr, size as usize, crate::os::vm::host_prot(prot)) {
+            // (Write-protect freshly committed guest pages; see `writewatch`.)
+            if WRITE_WATCH.load(std::sync::atomic::Ordering::Relaxed) && is_guest(addr, size) {
+                crate::os::writewatch::protect(addr, addr + size);
+            }
+            true
+        } else {
+            false
+        }
     };
     #[cfg(windows)]
     let short = |e: u32| matches!(e, 1455 | 8 | 14); // (ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY)

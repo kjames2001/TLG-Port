@@ -7,6 +7,7 @@ pub mod keymap;
 pub mod signals;
 pub mod teb;
 pub mod vm;
+pub mod writewatch;
 
 pub use context::Context;
 
