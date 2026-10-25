@@ -266,6 +266,41 @@ thread_local! {
     /// Data-watch page to write-protect again after this thread's single
     /// step, and the watched bytes' address and contents before the write.
     static WATCH_STEP: std::cell::Cell<(u64, u64, [u8; 16])> = const { std::cell::Cell::new((0, 0, [0; 16])) };
+    /// Linux: the guest page of this thread's last unclaimed access fault
+    /// and how often it was retried in a row (`retry_guest_fault`).
+    #[cfg(target_os = "linux")]
+    static GUEST_RETRY: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Unclaimed guest-range access faults that were retried (`tlg.log`:
+/// "access fault retries"); [1]: runs of retries that ended (the access went
+/// through, or the thread moved on to another page).
+#[cfg(target_os = "linux")]
+pub static GUEST_RETRIES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Linux: true to retry an access fault at `addr` that no handler claimed.
+/// Up to 64 times in a row for the same page (yielding in between, so the
+/// thread restoring it can finish); then false, and the fault is reported.
+/// Signal-safe: thread-local cell, atomics and sched_yield only.
+#[cfg(target_os = "linux")]
+fn retry_guest_fault(addr: u64) -> bool {
+    let page = addr & !0xFFF;
+    let (last, n) = GUEST_RETRY.with(|c| c.get());
+    if last == page && n >= 64 {
+        GUEST_RETRY.with(|c| c.set((0, 0)));
+        return false;
+    }
+    let n = if last == page { n + 1 } else {
+        // (A new page: the previous run of retries ended with the access done.)
+        if last != 0 {
+            GUEST_RETRIES[1].fetch_add(1, Ordering::Relaxed);
+        }
+        1
+    };
+    GUEST_RETRY.with(|c| c.set((page, n)));
+    GUEST_RETRIES[0].fetch_add(1, Ordering::Relaxed);
+    unsafe { libc::sched_yield() };
+    true
 }
 
 /// Data watchpoint (`TLG_DATA_WATCH=<hex addr>[+<hex len>]`, e.g. to find who
@@ -812,6 +847,17 @@ unsafe fn dispatch(exc: &crate::os::Exception, ctx: &mut crate::os::Context) -> 
             return true;
         }
         if crate::gpu::wbprobe::fault(exc.info[1], exc.info[0] == 1, rip, || format!("{} [{}]", describe(rip), crate::log::thread_name())) {
+            return true;
+        }
+        // Linux: the "another thread made it accessible meanwhile" checks
+        // above read the shadow protection map, which is only `try_read`
+        // from here and may lag the real protection (`vm::protect_raw`
+        // skips its update when the lock is busy) - unlike VirtualQuery on
+        // Windows. A guest-range access that races a restore is retried a
+        // few times (the hardware is the authority); a genuinely bad one
+        // still faults through.
+        #[cfg(target_os = "linux")]
+        if exc.info[0] != 8 && crate::mem::is_guest(exc.info[1], 1) && retry_guest_fault(exc.info[1]) {
             return true;
         }
     }

@@ -526,6 +526,13 @@ pub fn fault(addr: u64, exec: bool) -> bool {
 
 /// Report line.
 pub fn report() {
+    #[cfg(target_os = "linux")]
+    {
+        let r = crate::exception::GUEST_RETRIES[0].load(Ordering::Relaxed);
+        if r != 0 {
+            crate::info!("access fault retries: {r} (guest-range faults no handler claimed, retried: a restore raced the fault)");
+        }
+    }
     let g = STATE.lock();
     if g.entries.is_empty() && g.stats.lazy_writebacks == 0 {
         return;
