@@ -94,6 +94,29 @@ NVIDIA DLSS and NVIDIA Streamline are trademarks and/or registered trademarks of
 Corporation; Intel XeSS is a trademark of Intel Corporation; AMD FSR and FidelityFX are
 trademarks of Advanced Micro Devices, Inc.
 
+## Linux build (`linux-port` branch)
+
+Rust crates used only on Linux (fetched by Cargo, not included; versions in `Cargo.lock`):
+
+| Crate | Use | License |
+| --- | --- | --- |
+| libc | system calls (memory, signals, threads, files, evdev/hidraw) | MIT OR Apache-2.0 |
+| x11-dl | Xlib, XInput2, Xinerama and XRandR, loaded at run time (the game window and keyboard/mouse) | MIT |
+| pipewire, libspa (with their -sys crates) | audio output | MIT |
+| ffmpeg-next, ffmpeg-sys-next | video playback (the title's movies) | WTFPL |
+| ab_glyph (with ab_glyph_rasterizer, owned_ttf_parser, ttf-parser) | the PC settings pages' text | Apache-2.0 (ttf-parser: MIT OR Apache-2.0) |
+
+The AppImage (`tools/appimage.sh`) also carries, unmodified:
+
+| Component | Files | License |
+| --- | --- | --- |
+| FFmpeg (libavformat, libavcodec, libavutil, libswscale, libswresample) and the codec libraries they link, from the build host's distribution packages | `usr/lib/*.so*` | LGPL-2.1-or-later, or GPL-2.0-or-later where the distribution builds FFmpeg with GPL parts (both allow combining with the port's GPL-3.0); source from the distribution's source packages |
+| Liberation Sans 2 (Regular, Bold) | `usr/share/fonts/LiberationSans-*.ttf` | SIL Open Font License 1.1 (`usr/share/doc/fonts-liberation`) |
+
+Used from the Linux host at run time (not redistributed): glibc, the Vulkan loader and GPU
+drivers, X11 (or Xwayland), PipeWire, and optionally zenity or kdialog (folder picker) and
+wl-paste, xclip or xsel (clipboard).
+
 ## Used from Windows at run time (not redistributed)
 
 Vulkan (`vulkan-1.dll`, installed with the graphics driver), WASAPI, Media Foundation, XInput,

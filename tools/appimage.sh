@@ -99,6 +99,19 @@ fi
 ln -sf tlg-port.png "$APPDIR/.DirIcon"
 
 cp LICENSE README.md THIRD_PARTY.md THIRD_PARTY_NOTICES.txt "$APPDIR/usr/share/doc/tlg-port/"
+# The PC settings pages' text font: Liberation Sans (Arial's metrics, SIL
+# OFL 1.1), from the build host's fonts-liberation, with its licence. The
+# runtime looks for it in usr/share/fonts beside usr/bin.
+FONT_DIR=${TLG_FONT_SRC:-/usr/share/fonts/truetype/liberation}
+if [[ -f "$FONT_DIR/LiberationSans-Regular.ttf" && -f "$FONT_DIR/LiberationSans-Bold.ttf" ]]; then
+  mkdir -p "$APPDIR/usr/share/fonts" "$APPDIR/usr/share/doc/fonts-liberation"
+  install -m644 "$FONT_DIR/LiberationSans-Regular.ttf" "$FONT_DIR/LiberationSans-Bold.ttf" "$APPDIR/usr/share/fonts/"
+  for f in /usr/share/doc/fonts-liberation/copyright "$FONT_DIR/LICENSE"; do
+    [[ -f "$f" ]] && install -m644 "$f" "$APPDIR/usr/share/doc/fonts-liberation/"
+  done
+else
+  echo "warning: Liberation Sans not found in $FONT_DIR (fonts-liberation): the AppImage relies on the host's fonts for the PC settings text" >&2
+fi
 
 mkdir -p "$TOOLS"
 if [[ ! -x "$APPIMAGETOOL" ]]; then
