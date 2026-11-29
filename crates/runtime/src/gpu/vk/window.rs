@@ -128,10 +128,91 @@ static MODE_REQ: AtomicI32 = AtomicI32::new(4);
 /// Posted to the window: switch the display mode (WPARAM 0 toggle, 1
 /// windowed, 2 borderless, 3 fullscreen).
 const WM_APP_DISPLAY: u32 = WM_APP + 10;
+#[cfg(windows)]
+/// Windows' folder picker over the game's window (the PC Settings pages'
+/// save folder); None when cancelled. Exclusive full screen gives way to
+/// borderless meanwhile. The caller waits until it is closed.
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    let owner = WINDOW.get()?.hwnd;
+    let full = current_mode() == DisplayMode::Fullscreen;
+    if full {
+        let _ = request_mode(Some(DisplayMode::Borderless));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let title = title.to_string();
+    // (On a thread of its own: the dialog wants a single-threaded COM apartment.)
+    let r = std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::UI::Shell::*;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = (|| -> windows::core::Result<std::path::PathBuf> {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dlg.SetOptions(dlg.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            dlg.SetTitle(&windows::core::HSTRING::from(title.as_str()))?;
+            dlg.Show(Some(windows::Win32::Foundation::HWND(owner as _)))?;
+            let p = dlg.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as _));
+            Ok(std::path::PathBuf::from(s))
+        })();
+        CoUninitialize();
+        r.ok().filter(|p| p.is_absolute())
+    })
+    .join()
+    .ok()
+    .flatten();
+    if full {
+        let _ = request_mode(Some(DisplayMode::Fullscreen));
+    }
+    r
+}
+
+/// The folder picker on Linux (the PC Settings pages' save folder): the
+/// desktop's own dialog through `zenity` or `kdialog` when one is installed;
+/// None when cancelled or when neither is. Exclusive full screen gives way
+/// to borderless meanwhile. The caller waits until it is closed.
+#[cfg(target_os = "linux")]
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    let full = current_mode() == DisplayMode::Fullscreen;
+    if full {
+        let _ = request_mode(Some(DisplayMode::Borderless));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let tries: [(&str, Vec<&str>); 2] = [
+        ("zenity", vec!["--file-selection", "--directory", "--title", title]),
+        ("kdialog", vec!["--getexistingdirectory", ".", "--title", title]),
+    ];
+    let mut r = None;
+    for (prog, args) in tries {
+        match std::process::Command::new(prog).args(&args).output() {
+            Ok(out) => {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    r = Some(std::path::PathBuf::from(s)).filter(|p| p.is_absolute());
+                }
+                break;
+            }
+            // (Not installed: the next one.)
+            Err(_) => continue,
+        }
+    }
+    if r.is_none() {
+        crate::debug!("folder picker: none chosen (zenity or kdialog is needed for the dialog on Linux)");
+    }
+    if full {
+        let _ = request_mode(Some(DisplayMode::Fullscreen));
+    }
+    r
+}
 
 /// The monitor whose display mode was switched (device name, NUL-terminated).
 #[cfg(windows)]
 static SWITCHED: Mutex<Option<Vec<u16>>> = Mutex::new(None);
+
+/// The window's display mode now.
+pub fn current_mode() -> DisplayMode {
+    DISPLAY.lock().mode
+}
 
 pub fn get() -> Option<&'static Window> {
     WINDOW.get()
@@ -158,7 +239,9 @@ pub fn inject_mouse(dx: i64, dy: i64, ms: u64) {
         let (mut sx, mut sy) = (0i64, 0i64);
         for i in 1..=steps {
             let (tx, ty) = (dx * i / steps, dy * i / steps);
-            if !crate::input::mouse_motion(tx - sx, ty - sy) {
+            if crate::pc_menu::is_open() {
+                crate::pc_menu::mouse(tx - sx, ty - sy, PC_BUTTONS.load(Ordering::Relaxed), 0);
+            } else if !crate::input::mouse_motion(tx - sx, ty - sy) {
                 MOUSE_DX.fetch_add(tx - sx, Ordering::Relaxed);
                 MOUSE_DY.fetch_add(ty - sy, Ordering::Relaxed);
             }
@@ -169,6 +252,25 @@ pub fn inject_mouse(dx: i64, dy: i64, ms: u64) {
         }
     });
 }
+
+/// Debug (control `mousebtn <mask> [wheel]`): a PC page's mouse buttons
+/// held (bit 0 left, 1 right) and wheel notches, as if the mouse did that.
+pub fn inject_mouse_buttons(mask: u32, wheel: i32) {
+    if crate::pc_menu::is_open() {
+        PC_BUTTONS.store(mask, Ordering::Relaxed);
+        crate::pc_menu::mouse(0, 0, mask, wheel);
+    } else {
+        // (The game's: its menus and bindings.)
+        MOUSE_BUTTONS.store(mask, Ordering::Relaxed);
+        INJECTED_UNTIL.store(crate::log::elapsed_ms() as i64 + 1000, Ordering::Relaxed);
+        if wheel != 0 {
+            WHEEL.fetch_add(wheel, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The mouse buttons a PC settings page has seen held (bit 0 left, 1 right).
+static PC_BUTTONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Mouse input is live: captured, or injected motion pending.
 pub fn mouse_live() -> bool {
@@ -204,6 +306,8 @@ const VK_RETURN: u32 = 0x0D;
 #[cfg(windows)]
 const VK_F4: u32 = 0x73;
 #[cfg(windows)]
+const VK_F10: u32 = 0x79;
+#[cfg(windows)]
 const VK_F11: u32 = 0x7A;
 
 /// The left/right-specific key of a key message (Shift by scan code, Ctrl
@@ -234,6 +338,16 @@ fn specific_vk(wp: WPARAM, lp: LPARAM) -> usize {
         }
         v => v,
     }
+}
+
+/// Debug (control `key <vk hex> [ms]`): a keyboard key held for `ms`
+/// (default 100), as if pressed in the window.
+pub fn inject_key(vk: u8, ms: u64) {
+    KEYS[vk as usize].store(true, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("key-inject".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms.max(1)));
+        KEYS[vk as usize].store(false, Ordering::Relaxed);
+    });
 }
 
 /// Stores a key state and keeps the generic modifier (VK_SHIFT/Ctrl/Alt)
@@ -444,12 +558,14 @@ fn root_size() -> Option<(i32, i32)> {
     Some((w, h))
 }
 
-/// The size the game renders at (fixed when its executable loads): the
-/// setting `render_resolution` (development override TLG_RENDER_SIZE), or
-/// 16:9 within the display - the exclusive mode, the monitor (borderless)
-/// or the window's client area (windowed).
+/// The size the game renders at (fixed when its executable loads; asked
+/// once): the setting `render_resolution` (development override
+/// TLG_RENDER_SIZE) in the picture's shape (`aspect_ratio`; automatic: the
+/// display's), or that shape's largest size within the display - the
+/// exclusive mode, the monitor (borderless) or the window's client area
+/// (windowed).
 pub fn render_size() -> (u32, u32) {
-    use tlg_config::settings::{render_size_for, render_size_ok};
+    use tlg_config::settings::{aspect_of, render_size_fixed, render_size_for, render_size_ok};
     let dev = std::env::var("TLG_RENDER_SIZE").ok().and_then(|v| {
         let (w, h) = v.split_once('x')?;
         Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
@@ -458,41 +574,36 @@ pub fn render_size() -> (u32, u32) {
         return r;
     }
     let s = crate::config::settings();
-    if let Some(r) = s.render_resolution {
-        return r;
-    }
+    let shape = aspect_of(s);
     #[cfg(windows)]
-    {
-        let Some(m) = (unsafe { find_monitor(&s.monitor) }) else { return (1920, 1080) };
-        let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
-        let (w, h) = match s.display_mode {
-            DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
-            DisplayMode::Borderless => full,
-            DisplayMode::Windowed => {
-                let (w, h) = windowed_client(&m);
-                (w as u32, h as u32)
+    let area = match unsafe { find_monitor(&s.monitor) } {
+        Some(m) => {
+            let full = ((m.rect.right - m.rect.left).max(0) as u32, (m.rect.bottom - m.rect.top).max(0) as u32);
+            match s.display_mode {
+                DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
+                DisplayMode::Borderless => full,
+                DisplayMode::Windowed => {
+                    let (w, h) = windowed_client(&m);
+                    (w as u32, h as u32)
+                }
             }
-        };
-        render_size_for(w, h)
-    }
+        }
+        None => (1920, 1080),
+    };
     #[cfg(target_os = "linux")]
-    {
-        let Some(full) = root_size().map(|(rw, rh)| (rw as u32, rh as u32)) else {
-            return (1920, 1080);
-        };
-        let (w, h) = match s.display_mode {
+    let area = match root_size().map(|(rw, rh)| (rw as u32, rh as u32)) {
+        Some(full) => match s.display_mode {
             DisplayMode::Fullscreen => s.resolution.unwrap_or(full),
             DisplayMode::Borderless => full,
-            DisplayMode::Windowed => {
-                let (rw, rh) = root_size().unwrap_or((full.0 as i32, full.1 as i32));
-                let (w, h) = tlg_config::settings::window_size(crate::config::settings(), (rw as u32, rh as u32));
-                (w as u32, h as u32)
-            }
-        };
-        render_size_for(w, h)
+            DisplayMode::Windowed => tlg_config::settings::window_size(s, full),
+        },
+        None => (1920, 1080),
+    };
+    match s.render_resolution {
+        Some(r) => render_size_fixed(r, shape, area),
+        None => render_size_for(area.0, area.1, shape),
     }
 }
-
 /// The window rect for a client size at the window's DPI.
 #[cfg(windows)]
 unsafe fn frame_for_client(hwnd: HWND, w: i32, h: i32) -> (i32, i32) {
@@ -694,6 +805,26 @@ unsafe fn raw_input(lp: LPARAM) {
         return;
     }
     let m = unsafe { ri.data.mouse };
+    let flags = unsafe { m.Anonymous.Anonymous.usButtonFlags } as u32;
+    let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
+    // (A PC settings page takes the mouse whole: its pointer, buttons, wheel.)
+    if crate::pc_menu::is_open() {
+        let (dx, dy) = if m.usFlags & 1 == 0 { (m.lLastX as i64, m.lLastY as i64) } else { (0, 0) };
+        let mut held = PC_BUTTONS.load(Ordering::Relaxed);
+        for b in 0..2 {
+            if flags & (1 << (2 * b)) != 0 {
+                held |= 1 << b;
+            }
+            if flags & (2 << (2 * b)) != 0 {
+                held &= !(1 << b);
+            }
+        }
+        PC_BUTTONS.store(held, Ordering::Relaxed);
+        let wheel = if flags & RI_MOUSE_WHEEL as u32 != 0 { data as i32 / 120 } else { 0 };
+        crate::pc_menu::mouse(dx, dy, held, wheel);
+        return;
+    }
+    PC_BUTTONS.store(0, Ordering::Relaxed);
     // (Absolute-position devices such as tablets and remote desktops are not
     // raw counts: MOUSE_MOVE_ABSOLUTE.)
     // (Into the game camera at once - `input::mouse_motion` - or kept for
@@ -702,8 +833,6 @@ unsafe fn raw_input(lp: LPARAM) {
         MOUSE_DX.fetch_add(m.lLastX as i64, Ordering::Relaxed);
         MOUSE_DY.fetch_add(m.lLastY as i64, Ordering::Relaxed);
     }
-    let flags = unsafe { m.Anonymous.Anonymous.usButtonFlags } as u32;
-    let data = unsafe { m.Anonymous.Anonymous.usButtonData } as i16;
     for b in 0..5 {
         let (down, up) = (1u32 << (2 * b), 2u32 << (2 * b));
         if flags & down != 0 {
@@ -768,7 +897,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
+        // (Logged: any display mode change while the game runs, ours or a
+        // driver's - GitHub issue #4 reported one in borderless.)
         WM_DISPLAYCHANGE => {
+            let mode = DISPLAY.lock().mode;
+            crate::info!("display: the monitor's mode changed to {}x{} ({} bits per pixel) in {}", lp & 0xFFFF, (lp >> 16) & 0xFFFF, wp, mode_name(mode));
             unsafe { refit(hwnd) };
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -810,6 +943,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if (vk == VK_RETURN && alt) || vk == VK_F11 {
                 if !repeat {
                     unsafe { toggle_full(hwnd) };
+                }
+                return 0;
+            }
+            // F10 opens the PC settings (not game input).
+            if vk == VK_F10 {
+                if !repeat {
+                    crate::pc_menu::request_open();
                 }
                 return 0;
             }
@@ -1270,6 +1410,28 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
                     9 => Some(4),
                     _ => None,
                 };
+                // (A PC settings page takes the mouse whole: its pointer,
+                // left/right buttons, wheel - as `raw_input` on Windows.)
+                if CAPTURED.load(Ordering::Relaxed) && crate::pc_menu::is_open() {
+                    let mut held = PC_BUTTONS.load(Ordering::Relaxed);
+                    let mut wheel = 0;
+                    match button {
+                        1 | 3 => {
+                            let bit = if button == 1 { 1 } else { 2 };
+                            if down {
+                                held |= bit;
+                            } else {
+                                held &= !bit;
+                            }
+                        }
+                        4 | 5 if down => wheel = if button == 4 { 1 } else { -1 },
+                        _ => {}
+                    }
+                    PC_BUTTONS.store(held, Ordering::Relaxed);
+                    crate::pc_menu::mouse(0, 0, held, wheel);
+                    continue;
+                }
+                PC_BUTTONS.store(0, Ordering::Relaxed);
                 if button == 4 || button == 5 {
                     if down {
                         WHEEL.fetch_add(if button == 4 { 1 } else { -1 }, Ordering::Relaxed);
@@ -1350,7 +1512,11 @@ fn ui_lx(title: String, tx: std::sync::mpsc::Sender<Result<(usize, u64), String>
                                     // (Into the game camera at once -
                                     // `input::mouse_motion` - or kept for
                                     // the pad read.)
-                                    if (dx, dy) != (0, 0) && !crate::input::mouse_motion(dx, dy) {
+                                    if crate::pc_menu::is_open() {
+                                        if (dx, dy) != (0, 0) {
+                                            crate::pc_menu::mouse(dx, dy, PC_BUTTONS.load(Ordering::Relaxed), 0);
+                                        }
+                                    } else if (dx, dy) != (0, 0) && !crate::input::mouse_motion(dx, dy) {
                                         MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
                                         MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
                                     }
@@ -1427,6 +1593,11 @@ fn handle_key_lx(d: *mut x11_dl::xlib::Display, w: x11_dl::xlib::Window, k: x11_
         let alt = k.state & (Mod1Mask as u32) != 0;
         if vk as u32 == RELEASE_KEY.load(Ordering::Relaxed) && CAPTURED.load(Ordering::Relaxed) {
             release_lx(d);
+            return;
+        }
+        // F10 opens the PC settings (not game input).
+        if vk == 0x79 {
+            crate::pc_menu::request_open();
             return;
         }
         // Alt+Enter and F11 switch the display mode (not game input).

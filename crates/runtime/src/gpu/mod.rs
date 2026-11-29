@@ -1,5 +1,105 @@
 //! GPU emulation front end: submission queues, compute rings and events.
 
+/// The game's 2D interface area (menus, prompts, subtitles): its size in
+/// percent of the screen's height (PC Settings `hud_size`) and, on pictures
+/// wider than 16:9, a 16:9 area in the middle. f32 bits; 0: not set.
+static UI_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The menus and HUD size changed (percent).
+pub fn set_ui_scale(pct: u32) {
+    UI_SCALE.store((pct.clamp(50, 150) as f32 / 100.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn ui_scale() -> f32 {
+    match UI_SCALE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 1.0,
+        b => f32::from_bits(b),
+    }
+}
+
+/// The game renders a picture wider or taller than 16:9 (its interface then
+/// keeps a 16:9 area).
+pub static UI_NOT_16_9: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The game's render size (width << 32 | height; 0 before the executable
+/// loads).
+pub static RENDER_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The size the game renders its scene at (width << 32 | height): the render
+/// size, or below it while upscaling (`upscale::render_scale`); 0 before the
+/// game's display mode is set (then RENDER_SIZE).
+pub static SCENE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The scene's size (`SCENE_SIZE`, else the render size).
+pub fn scene_size() -> (u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = match SCENE_SIZE.load(Relaxed) {
+        0 => RENDER_SIZE.load(Relaxed),
+        s => s,
+    };
+    ((s >> 32) as u32, s as u32)
+}
+
+/// The scene's sub-pixel jitter for the upscalers, in pixels of the render
+/// size (x and y as f32 bits; 0: none): `scene_jitter`.
+pub static JITTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The `jitter` control command set JITTER (applied without an upscaler).
+pub static JITTER_DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The viewport offset that jitters a draw: the scene's draws only - those
+/// that test depth into a viewport of the whole render size or half of it
+/// (the game's half-size transparents), at that viewport's scale. Shadow
+/// maps, full-screen passes and the interface keep theirs. Debug:
+/// TLG_JITTER_TEST=<x>,<y> (pixels) holds a fixed offset.
+pub fn scene_jitter(vp_w: f32, vp_h: f32, depth_test: bool) -> Option<(f32, f32)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TEST: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    let test = *TEST.get_or_init(|| {
+        let v = std::env::var("TLG_JITTER_TEST").ok()?;
+        let (x, y) = v.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    let bits = JITTER.load(Relaxed);
+    let (jx, jy) = match test {
+        Some(t) => t,
+        // (No upscaler now: no jitter, whatever the last one left.)
+        None if bits == 0 || (!upscale::active() && !JITTER_DEBUG.load(Relaxed)) => return None,
+        None => (f32::from_bits((bits >> 32) as u32), f32::from_bits(bits as u32)),
+    };
+    if !depth_test {
+        return None;
+    }
+    let (rw, rh) = scene_size();
+    let (rw, rh) = (rw as f32, rh as f32);
+    if rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
+    let k = if near(vp_w, rw) && near(vp_h.abs(), rh) {
+        1.0
+    } else if near(vp_w, rw / 2.0) && near(vp_h.abs(), rh / 2.0) {
+        0.5
+    } else {
+        return None;
+    };
+    Some((jx * k, jy * k))
+}
+
+/// Whether the interface is drawn anywhere but the whole picture (a draw's
+/// target size decides the 16:9 part: `ui_area`).
+pub fn ui_area_active() -> bool {
+    ui_scale() != 1.0 || UI_NOT_16_9.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The interface area in a `w` x `h` target: x, y, width, height - the
+/// largest 16:9 area in the middle, at the menus and HUD size.
+pub fn ui_area(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let s = ui_scale();
+    let (bw, bh) = if w * 9.0 > h * 16.0 { (h * 16.0 / 9.0, h) } else { (w, w * 9.0 / 16.0) };
+    let (aw, ah) = (bw * s, bh * s);
+    ((w - aw) / 2.0, (h - ah) / 2.0, aw, ah)
+}
+
 pub mod copier;
 pub mod cp;
 pub mod cpuwatch;
@@ -16,6 +116,7 @@ pub mod suballoc;
 pub mod shaders;
 pub mod texdump;
 pub mod tiling;
+pub mod upscale;
 pub mod shader_dump;
 pub mod vk;
 pub mod wbprobe;
@@ -799,7 +900,7 @@ fn gfx_thread() {
             crate::info!("gfx: submission {} done; busy {:.1}s of {:.1}s; queued {}; stats {:?}", n, busy.as_secs_f64(), started.elapsed().as_secs_f64(), q.pending.lock().len(), cp.stats);
             if let Some(r) = render::RENDERER.lock().as_mut() {
                 let images = r.image_count();
-                crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}; depth views: cropped copies {} ({} by compute), direct for texel loads {}; color shadows: copies {}, texel-load lookups {} ({} served by the target)", r.draws, r.dispatches, r.skipped, images, r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips(), render::DEPTH_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed));
+                crate::info!("renderer: draws {} dispatches {} skipped {} images {} pipelines {}; write-backs skipped for reused memory {}; reused render targets sampled from guest memory {}; texture validations settled by edge pages {}; large zero textures cleared {}; depth views: cropped copies {} ({} by compute), direct for texel loads {}; color shadows: copies {}, texel-load lookups {} ({} served by the target)", r.draws, r.dispatches, r.skipped, images, r.pipeline_count(), r.reused_skips(), r.reused_targets(), r.edge_skips(), r.zero_textures(), render::DEPTH_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed), render::DEPTH_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[0].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[1].load(std::sync::atomic::Ordering::Relaxed), render::SHADOW_VIEWS[2].load(std::sync::atomic::Ordering::Relaxed));
                 let ub = r.upload_bytes;
                 crate::info!("buffer copies: written {} MiB, misaligned {} MiB, pending writes {} MiB, indices {} MiB; read-only copies reused {} times ({} MiB; {} made by an earlier batch); read-only copies into the BAR ring {} ({} MiB; {} to the host ring for want of room); index data from the mirror {} draws ({} MiB)", ub[0] >> 20, ub[1] >> 20, ub[2] >> 20, ub[3] >> 20, r.upload_reused.0, r.upload_reused.1 >> 20, r.upload_xreused, r.bar_uploads.0, r.bar_uploads.1 >> 20, r.bar_uploads.2, r.index_mirrored.0, r.index_mirrored.1 >> 20);
                 crate::info!("render targets (de)tiled on the GPU: reloads {}, write-backs {}; linear images written back for CPU reads {} ({} on the CPU); textures detiled on the GPU {}; ring-full retries {}", r.gpu_remaps[0], r.gpu_remaps[1], r.readbacks()[0] + r.readbacks()[1], r.readbacks()[0], r.gpu_tex_uploads, r.ring_retries);
@@ -1541,7 +1642,19 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let k = (copier::COPIES.load(Ordering::Relaxed), copier::WAITS.load(Ordering::Relaxed), copier::WAIT_NS.load(Ordering::Relaxed));
             let pk = std::mem::replace(&mut *LAST_CP.lock(), k);
             if k.0 > pk.0 {
-                recorder.push_str(&format!("; ring copies {} by the copy thread ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)", k.0 - pk.0, copier::INLINE.swap(0, Ordering::Relaxed), copier::WAKES.swap(0, Ordering::Relaxed), k.1 - pk.1, (k.2 - pk.2) / 1_000_000));
+                let (bytes, big, bign, ns) = (copier::BYTES.swap(0, Ordering::Relaxed), copier::BIG_BYTES.swap(0, Ordering::Relaxed), copier::BIG_COPIES.swap(0, Ordering::Relaxed), copier::COPY_NS.swap(0, Ordering::Relaxed));
+                recorder.push_str(&format!(
+                    "; ring copies {} by the copy thread ({} MiB in {} ms; {} of 1 MiB+, {} MiB) ({} by the CPs while it slept, {} woke it), {} waits for them ({} ms)",
+                    k.0 - pk.0,
+                    bytes >> 20,
+                    ns / 1_000_000,
+                    bign,
+                    big >> 20,
+                    copier::INLINE.swap(0, Ordering::Relaxed),
+                    copier::WAKES.swap(0, Ordering::Relaxed),
+                    k.1 - pk.1,
+                    (k.2 - pk.2) / 1_000_000
+                ));
             }
             // (Shader stages prepared ahead: used, none made, invalid.)
             let pa: [u64; 15] = std::array::from_fn(|i| prepahead::STATS[i].swap(0, Ordering::Relaxed));
@@ -1592,6 +1705,9 @@ fn perf_log(prev: &mut Option<PerfSnap>) {
             let top: Vec<String> = fills.iter().take(8).map(|&((b, s, why), (n, bytes))| format!("{n} x {b:#x}+{s:#x} {why} ({} KiB)", bytes >> 10)).collect();
             let ci: [u64; 2] = std::array::from_fn(|i| render::COPYIN_STATS[i].swap(0, Ordering::Relaxed));
             crate::info!("mirror copy-ins/s: {} MiB for {} bindings ({} copies in their batch, {} ahead of it); largest: {}", total >> 20, fills.iter().map(|f| f.1.0).sum::<u64>(), ci[0], ci[1], top.join(", "));
+            fills.sort_by_key(|&(_, (n, _))| std::cmp::Reverse(n));
+            let most: Vec<String> = fills.iter().take(12).map(|&((b, s, why), (n, bytes))| format!("{n} x {b:#x}+{s:#x} {why} ({} KiB)", bytes >> 10)).collect();
+            crate::info!("mirror copy-ins/s, most frequent: {} ranges; {}", fills.len(), most.join(", "));
         }
         let mut wbs: Vec<((u64, u64, bool), u64)> = render::WRITEBACK_SITES.lock().take().map(|m| m.into_iter().collect()).unwrap_or_default();
         if !wbs.is_empty() {

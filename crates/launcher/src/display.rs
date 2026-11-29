@@ -113,7 +113,7 @@ pub fn build(app: &mut App) {
             // (Only a problem is shown: no card the game can use.)
             if g.iter().all(|x| x.problem.is_some()) {
                 let notes: Vec<String> = g.iter().filter_map(|x| x.problem.as_ref().map(|e| format!("{}: {e}", x.name))).collect();
-                unsafe { ui::set_text(h(p.gpu_note), &format!("No usable graphics card. {}", notes.join("; "))) };
+                unsafe { ui::set_text(h(p.gpu_note), &format!("No usable graphics card. {}", notes.join(". "))) };
             }
         }
         Err(e) => unsafe { ui::set_text(h(p.gpu_note), &e) },
@@ -155,7 +155,7 @@ pub fn load(app: &mut App) {
             VSync::Off => 1,
             VSync::Fast => 2,
         });
-        let caps: Vec<String> = settings::OFFERED_FRAME_CAPS.iter().map(|&c| cap_name(c).into()).collect();
+        let caps: Vec<String> = settings::OFFERED_FRAME_CAPS.iter().map(|&c| cap_name(c)).collect();
         ui::combo_fill(h(p.cap), &caps, settings::OFFERED_FRAME_CAPS.iter().position(|&c| c == s.frame_cap).unwrap_or(0));
         ui::combo_fill(h(p.shaders), &["Wait for them".into(), "Draw without them meanwhile".into()], (s.new_shaders == NewShaders::Skip) as usize);
         // HDR: used where Windows HDR is on for the game's monitor.
@@ -187,11 +187,12 @@ pub fn load(app: &mut App) {
     fill_monitor_lists(app);
 }
 
-fn cap_name(c: FrameCap) -> &'static str {
+fn cap_name(c: FrameCap) -> String {
     match c {
-        FrameCap::Game => "30 fps",
-        FrameCap::Fps60 => "60 fps",
-        FrameCap::Off => "Uncapped (Not recommended)",
+        FrameCap::Game => "30 fps".into(),
+        FrameCap::Fps60 => "60 fps".into(),
+        FrameCap::Fps(n) => format!("{n} fps"),
+        FrameCap::Off => "Uncapped (Not recommended)".into(),
     }
 }
 
@@ -263,7 +264,10 @@ fn fill_render(app: &mut App) {
         DisplayMode::Borderless => (m.width, m.height),
         DisplayMode::Windowed => settings::window_size(&s, m.work),
     };
-    let (dw, dh) = settings::render_size_for(area.0, area.1);
+    // (In the picture's shape: PC Settings `aspect_ratio`, automatic the
+    // display's; the 16:9 sizes name a height.)
+    let shape = settings::aspect_of(&s);
+    let (dw, dh) = settings::render_size_for(area.0, area.1, shape);
     let mut renders: Vec<Option<(u32, u32)>> = vec![None];
     renders.extend(RENDER_SIZES.iter().map(|&r| Some(r)));
     if let Some(r) = s.render_resolution.filter(|r| !RENDER_SIZES.contains(r)) {
@@ -273,7 +277,10 @@ fn fill_render(app: &mut App) {
         .iter()
         .map(|r| match *r {
             None => format!("Same as the display ({dw} x {dh})"),
-            Some((w, hh)) => format!("{w} x {hh}"),
+            Some(r) => {
+                let (w, hh) = settings::render_size_fixed(r, shape, area);
+                format!("{w} x {hh}")
+            }
         })
         .collect();
     let i = renders.iter().position(|&r| r == s.render_resolution).unwrap_or(0);
@@ -348,7 +355,7 @@ pub fn command(app: &mut App, id: i32, code: u32) {
         _ => return,
     }
     app.save_settings();
-    app.set_status("Saved; applies the next time the game starts.");
+    app.set_status("Saved. Applies at the next start.");
 }
 
 /// The volume slider moved.

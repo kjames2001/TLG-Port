@@ -1,5 +1,6 @@
 //! Vulkan device context shared by the renderer and the presenter.
 
+pub mod layers;
 pub mod present;
 pub mod requirements;
 pub mod window;
@@ -38,6 +39,9 @@ pub struct Ctx {
     pub ext_host: Option<ash::ext::external_memory_host::Device>,
     /// VK_EXT_memory_budget enabled (see `vram`).
     pub mem_budget: bool,
+    /// VK_EXT_full_screen_exclusive enabled: swapchains outside exclusive
+    /// full screen are created with it disallowed (present.rs).
+    pub fse: bool,
     /// VK_EXT_conditional_rendering (fast-clear metadata decided on the GPU).
     pub cond_render: Option<ash::ext::conditional_rendering::Device>,
     /// shaderClipDistance / shaderCullDistance enabled.
@@ -167,6 +171,7 @@ pub fn init() -> Result<(), String> {
     if CTX.get().is_some() {
         return Ok(());
     }
+    layers::prepare(crate::config::settings().overlays);
     unsafe {
         let entry = ash::Entry::load().map_err(|e| format!("loading Vulkan: {e}"))?;
         let app_name = c"tlg";
@@ -195,6 +200,18 @@ pub fn init() -> Result<(), String> {
         let inst_exts = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
         if inst_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::swapchain_colorspace::NAME) {
             exts.push(ash::ext::swapchain_colorspace::NAME.as_ptr());
+        }
+        // (VK_EXT_full_screen_exclusive's requirement.)
+        let caps2 = inst_exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::get_surface_capabilities2::NAME);
+        if caps2 {
+            exts.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
+        // (An upscaler's needs: `gpu::upscale`.)
+        let up_inst = super::upscale::instance_extensions(&inst_exts);
+        for e in &up_inst {
+            if !exts.iter().any(|&p| CStr::from_ptr(p) == e.as_c_str()) {
+                exts.push(e.as_ptr());
+            }
         }
         let ici = vk::InstanceCreateInfo::default().application_info(&app).enabled_layer_names(&layers).enabled_extension_names(&exts);
         let instance = entry.create_instance(&ici, None).map_err(|e| format!("vkCreateInstance: {e}"))?;
@@ -271,6 +288,17 @@ pub fn init() -> Result<(), String> {
         if mem_budget {
             dexts.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        // A borderless window is not to be taken exclusively by the driver
+        // (NVIDIA's did, with its own display mode: GitHub issue #4).
+        let fse = caps2
+            && instance
+                .enumerate_device_extension_properties(pdev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::full_screen_exclusive::NAME);
+        if fse {
+            dexts.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+        }
         // Out-of-range buffer/image accesses must not fault: GCN bounds-checks
         // buffer accesses against the descriptor (loads return 0, stores are
         // dropped), and titles rely on it. robustness2 gives exactly that.
@@ -341,7 +369,13 @@ pub fn init() -> Result<(), String> {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
             instance.get_physical_device_properties2(pdev, &mut p2);
             crate::info!("Vulkan subgroups: {}-{} wide, size control {} (stages {:?})", p13.min_subgroup_size, p13.max_subgroup_size, s13.subgroup_size_control, p13.required_subgroup_size_stages);
-            s13.subgroup_size_control != 0 && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)
+            // (TLG_NO_WAVE64=1: the device's own choice, as on 32-wide
+            // devices - a test for AMD-only looks, GitHub issue #18.)
+            let off = std::env::var("TLG_NO_WAVE64").is_ok_and(|v| v == "1");
+            if off {
+                crate::info!("TLG_NO_WAVE64=1: no 64-wide compute subgroups asked for");
+            }
+            !off && s13.subgroup_size_control != 0 && p13.min_subgroup_size <= 64 && p13.max_subgroup_size >= 64 && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)
         };
         let mirror_clamp = {
             let mut s12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -354,7 +388,7 @@ pub fn init() -> Result<(), String> {
             && have.sparse_residency_buffer != 0
             && instance.get_physical_device_queue_family_properties(pdev)[qf as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
             && !std::env::var("TLG_SPARSE").is_ok_and(|v| v == "0");
-        let features = vk::PhysicalDeviceFeatures::default()
+        let mut features = vk::PhysicalDeviceFeatures::default()
             .sparse_binding(sparse)
             .sparse_residency_buffer(sparse)
             .occlusion_query_precise(occl_precise)
@@ -400,10 +434,24 @@ pub fn init() -> Result<(), String> {
         if checkpoints {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
+        // (An upscaler's extensions and features: `gpu::upscale`.)
+        let up_dev = super::upscale::device_needs(&instance, pdev);
+        for e in &up_dev.extensions {
+            if !dexts.iter().any(|&p| CStr::from_ptr(p) == e.as_c_str()) {
+                dexts.push(e.as_ptr());
+            }
+        }
+        if up_dev.mutable_descriptor && !dexts.iter().any(|&p| CStr::from_ptr(p) == ash::ext::mutable_descriptor_type::NAME) {
+            dexts.push(ash::ext::mutable_descriptor_type::NAME.as_ptr());
+        }
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        super::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
+        let mut mdt = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
             .enabled_extension_names(&dexts)
             .enabled_features(&features)
+            .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
         if has_robust2 {
@@ -415,7 +463,11 @@ pub fn init() -> Result<(), String> {
         if device_fault {
             dci = dci.push_next(&mut fault_features);
         }
+        if up_dev.mutable_descriptor {
+            dci = dci.push_next(&mut mdt);
+        }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
+        super::upscale::device_created(&instance, pdev, &device, qf, if two_queues { 2 } else { 1 });
         crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (TLG_GPU_DIAG)");
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
@@ -443,6 +495,7 @@ pub fn init() -> Result<(), String> {
             ext_host: (host_import && std::env::var("TLG_ZERO_COPY").is_ok_and(|v| v == "1"))
                 .then(|| ash::ext::external_memory_host::Device::new(&instance, &device)),
             mem_budget,
+            fse,
             cond_render: cond_render.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device)),
             device_fault: device_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device)),
             checkpoints: checkpoints.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device)),
@@ -519,6 +572,20 @@ impl Ctx {
                 used += b.heap_usage[i];
                 budget += b.heap_budget[i];
             }
+        }
+        // TLG_VRAM_BUDGET_MIB=<n>: a smaller budget for tests (the pressure
+        // levels and eviction of a smaller card; the driver still has all of
+        // this card's memory).
+        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let cap = *CAP.get_or_init(|| {
+            let mib = std::env::var("TLG_VRAM_BUDGET_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            if mib > 0 {
+                crate::info!("VRAM budget capped at {mib} MiB for this run (TLG_VRAM_BUDGET_MIB)");
+            }
+            mib << 20
+        });
+        if cap > 0 {
+            budget = budget.min(cap);
         }
         Some((used, budget))
     }
@@ -747,6 +814,25 @@ impl Ctx {
     /// `submit` of several command buffers, executed in order.
     pub fn submit_cmds(&self, cmds: &[vk::CommandBuffer], wait: &[(vk::Semaphore, vk::PipelineStageFlags)], signal: &[vk::Semaphore], fence: vk::Fence) -> Result<(), String> {
         self.submit_to(&self.queue, cmds, wait, signal, fence)
+    }
+
+    /// Waits for a submitted `fence`, through timeouts for up to a minute (a
+    /// wait that returns at once, as AMD's drivers do for a fence not yet
+    /// submitted, pauses before the next): Err for a hang or a lost device.
+    pub fn wait_fence(&self, fence: vk::Fence) -> Result<(), vk::Result> {
+        let t0 = std::time::Instant::now();
+        loop {
+            let t = std::time::Instant::now();
+            match unsafe { self.device.wait_for_fences(&[fence], true, 1_000_000_000) } {
+                Ok(()) => return Ok(()),
+                Err(vk::Result::TIMEOUT) if t0.elapsed() < std::time::Duration::from_secs(60) => {
+                    if t.elapsed() < std::time::Duration::from_millis(1) {
+                        std::thread::sleep(std::time::Duration::from_micros(500));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// `submit_cmds` to a given queue (`queue` or `present_queue`).

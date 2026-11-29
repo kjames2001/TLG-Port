@@ -41,6 +41,18 @@ pub fn init() {
         // scheduler handles them, and Linux condvar waits are not tick-quantized.
         crate::debug!("time: timer resolution / power throttling are Windows-only (host handles it)");
     }
+    // A controller's input does not reset Windows' idle timers: the display
+    // turned off or the screen saver started during cutscenes and controller
+    // play (issue #19). The main thread, which calls this and lives as long as
+    // the process, keeps the display and the system on while the game runs.
+    // (Linux: the session's idle inhibition is the compositor's - gamescope,
+    // or Steam while a game runs.)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+        let prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+        crate::info!("display and system kept on while running -> {}", if prev != 0 { "ok" } else { "failed" });
+    }
     CLOCK.get_or_init(|| {
         let t0 = Instant::now();
         let c0 = unsafe { core::arch::x86_64::_rdtsc() };

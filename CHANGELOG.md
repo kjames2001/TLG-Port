@@ -1,5 +1,179 @@
 # Changelog
 
+## 0.8.3
+
+- Fixed: at the 60 fps limit or without one, Trico could miss the boy at
+  the Pit's collapsing passage and the boy fell (GitHub issue #17). 0.8.2
+  kept slow motion moving with half steps, but the game's physics moves in
+  whole steps of 1/360 s, so the boy's jump went wrong. Slow motion now
+  moves in whole steps as the game does. In the deepest slow motion
+  (Trico's catches) the frame rate drops to 30 for its few seconds, as on
+  a PS4, so no press is lost.
+- PC Settings > Quit Game closes the game after a Yes (GitHub issue #23).
+- Frame Rate Limit (PC Settings and the launcher) also offers 90, 120 and
+  144. Game speed stays the same at each.
+- Fixed: without a frame-rate limit the game ran slower than real time at
+  some rates (116-119, 156-179 and 237-359 fps). It now keeps its normal
+  speed at any rate up to 360 fps, the most it shows without a limit.
+- Fixed: on graphics cards with less video memory (such as 8 GB) the game
+  could start to stutter and lose frames after a while of playing, until a
+  restart (GitHub issue #25). The port kept the textures of every area
+  visited in video memory. Once it was full, Windows moved video memory out
+  to system memory and every frame slowed down. Textures the game no longer
+  uses are now released from video memory.
+- Fixed: after the ending the game closed with "The game stopped" (GitHub
+  issue #25). There the game restarts itself to go back to the title
+  screen, as on a PS4, and the port now starts it again.
+- The mouse pointer also selects in the title screen and the pause menu and
+  in their Yes/No questions: point at an item and click it.
+- PC Settings > Anti-Aliasing names DLSS, XeSS and FSR by what they do in
+  the session: "DLSS (DLAA)" with Upscaling Off, "DLSS" when the game
+  started with an Upscaling mode (GitHub issue #27). An Upscaling mode
+  applies at the next start.
+- Fixed: with Shadows High, part of a frame's work was skipped while an
+  area loaded its larger shadow maps, and the load paused longer than
+  needed (GitHub issue #25).
+- Fixed: with Shadows High, the title screen paused for 2 to 4 seconds as
+  it loaded. The port read a still empty 256 MB shadow map from game memory
+  again in each of those frames. It now clears it on the graphics card.
+- If the game cannot start on a system at all (for example under Wine or
+  Proton), the log and a message now say why (GitHub issue #14). Before,
+  the launcher saw only an exit code and no log.
+
+## 0.8.2
+
+- Fixed: slow-motion scenes froze at the 60 fps limit or without a limit,
+  e.g. the collapsing bridge (GitHub issues #17 and #22). Above 30 fps the
+  game rounded its slowed time step down to nothing; slow motion now runs
+  at the PS4's speed at any frame rate (other slow scenes ran slower than
+  on a PS4 before).
+- Fixed: with Shadows High (and Low) some areas were lit by the sun as if
+  in the open, e.g. after the fallen-pillar chasm and in the chain room
+  (GitHub issue #21, and #3's comment). The game copies its prepared sun
+  shadow maps texel for texel, so a larger shadow map got only a quarter of
+  them; the copy now fills the whole map.
+- Skip Intro Logos also skips the black screen before the title (GitHub
+  issue #15): the title comes after about 7 seconds instead of 26.
+- The display and the PC no longer go to sleep and the screen saver no
+  longer starts while the game runs, also when you play with a controller
+  (GitHub issue #19).
+- Overlays: other programs' overlays and capture hooks that load into the
+  game as Vulkan layers are listed in the log. If one of them crashes the
+  game, the launcher's error message names it and offers to start without
+  them (settings.txt: overlays = off).
+- New PC Settings page, Extras: content cut from the game that its files
+  still hold, each off until you turn it on (GitHub issue #20). Trico's
+  drool when he smells the smell pots, 23 narrator hints cut shortly before
+  release (they don't count for the hints trophy), the E3 demo's slow
+  motion at the collapsing bridge jump, and Trico now and then sniffing and
+  pawing the boy.
+- Shorter texts in PC Settings, the launcher and the settings files.
+
+## 0.8.1
+
+- Fixed: leaving the game's Options menu (Back or cancel) locked the menus,
+  on the title screen and in the pause menu, also after changing a setting
+  there (GitHub issues #12 and #13). The PC Settings item in the list never
+  finished the list's closing; the port now takes it out of the list as the
+  list closes.
+- Fixed: changing Shadows to High or Ultra while playing crashed the game a
+  few seconds later (GitHub issue #12): the larger shadow map no longer fit
+  the game's graphics memory by then. Shadows now change at the next start,
+  and High gets the graphics memory it needs on top. Ultra is gone: its map
+  is too large for the game's memory system (a setting of Ultra is High).
+
+## 0.8.0
+
+PC features, in the game itself:
+
+- PC Settings in the game's own menus: Options > PC Settings on the title
+  screen and in the pause menu, or F10 while playing (it pauses the game).
+  The pages look and work like the game's Options pages, with a controller,
+  the keyboard or the mouse. Most settings take effect at once; the render
+  resolution, the aspect ratio and the intro logos at the next start. The
+  launcher keeps its settings too.
+- DLSS, XeSS and FSR (PC Settings > Graphics > Anti-Aliasing, live): the
+  game's SMAA, or NVIDIA DLSS (DLAA), Intel XeSS or AMD FSR as anti-aliasing
+  at the render resolution, fed the game's own motion vectors and depth.
+  With Upscaling (Quality 67%, Balanced 58%, Performance 50%, Ultra
+  Performance 33%; at the next start) the game renders below the render
+  resolution and the chosen upscaler brings it up. Only the ones your PC can
+  run are listed: DLSS needs an NVIDIA RTX graphics card; XeSS and FSR run
+  on recent graphics cards of any make (FSR 4 on AMD's newer cards, FSR 3.1
+  elsewhere). XeSS, FSR and NVIDIA Streamline come in the "upscalers"
+  folder; DLSS itself needs your own copy of NVIDIA's nvngx_dlss.dll there
+  (NVIDIA's license; see the readme).
+- Graphics beyond the PS4's, live: sharpening (0-200%), shadows (low, PS4,
+  high, ultra), texture filtering (2x-16x), ambient occlusion (off, half,
+  full resolution), screen-space reflections, volumetric fog and light
+  shafts on or off. Camera effects on or off: motion blur, depth of field,
+  bloom, chromatic aberration, vignette.
+- Wide and tall screens: 21:9, 32:9 and 16:10 (Automatic: your screen's own
+  shape). A wider picture shows more to the sides and a taller one more
+  above and below, without stretching; the menus, prompts and subtitles keep
+  the game's 16:9 place in the middle. Render sizes up to 7680 wide (at most
+  3840x2160's pixels, so 32:9 reaches 5120x1440). The fixed render
+  resolutions now name a height (1080p at 21:9 is 2560x1080).
+- Button prompts follow the device you use and switch at once: Xbox buttons
+  with an Xbox controller, the PS4's with a DUALSHOCK 4 or DualSense, and
+  with keyboard and mouse each prompt's own keys and mouse buttons - your
+  bindings, redrawn when you change them (GitHub issue #11). The keys can be
+  changed in the game: PC Settings > Controls > Key Bindings.
+- A mouse pointer in the game's menus: in the Options lists and the PC
+  Settings pages it selects what it points at; in the title and pause menus
+  the click and the wheel work on the selection.
+- The frame-rate limit (30, 60 or none) changes while you play.
+- Menu and HUD size (60-110%), an option to skip the intro logos, mouse
+  sensitivity; mouse look follows the game's own camera inversion options.
+- At the first start the port picks settings that suit the PC (from the
+  graphics card, processor and monitor): display mode, render resolution,
+  frame-rate limit, texture filtering, shadows and ambient occlusion.
+- Sound: 5.1 and 7.1 output (Automatic follows Windows' speaker set-up),
+  headphone surround through Windows Sonic for Headphones or Dolby Atmos for
+  Headphones (with spatial sound on for the device in Windows), and a choice
+  of sound device. On Windows' default device the game follows when the
+  default changes.
+- Achievements: a pop-up in the game's style when you unlock a trophy, and
+  the list of all trophies with their icons and unlock dates (PC Settings >
+  Achievements). The icons come from your game files. The names and
+  descriptions are encrypted in them: give the port the PS4 trophy key -
+  in the launcher (Game files > Trophy key) or pasted on the Achievements
+  page (Trophy Names) - and it shows them; otherwise the trophies are
+  numbered. The port does not include the key.
+- Saved games: a choice of save folder (PC Settings > Saved Games). An empty
+  new folder gets copies of your saves, and the game uses it from then on.
+- Fixed a crash in the cutscene after the cave at 3840x2160 (GitHub issue
+  #10): the game ran out of graphics memory there. Its graphics memory now
+  grows with the render resolution.
+
+## 0.7.2
+
+- Fixed a crash on the way into the last cutscene (GitHub issue #7): the
+  game ran out of its graphics memory while loading the ending on top of the
+  area before it ("vram allocation failed!" in the log), then crashed. Slower
+  graphics cards, integrated ones especially, hit it most. The game now gets
+  the larger graphics memory a PS4 Pro gives it (512 MB more) at every
+  resolution, not only above 1080p.
+- AMD graphics: the port could treat a batch of graphics work as finished
+  before the graphics card had run it - mostly in the first seconds, while
+  shaders are being prepared - and hand the game results too early. It now
+  waits until the work is submitted and done. (Found in a log from an AMD
+  system; not tested on AMD hardware yet.)
+- Borderless (GitHub issue #4): some graphics drivers (NVIDIA's) took a
+  borderless window that covers the screen for exclusive fullscreen and
+  switched the monitor to a resolution and refresh rate of their own.
+  Borderless and windowed now tell the driver not to; exclusive fullscreen
+  stays as it was. The log now notes any display mode change while the game
+  runs.
+- Fixed a rare crash while the title screen loads, about half a minute
+  after the start: the game could look at Trico's skeleton a moment before
+  it existed. It happened more often while another program kept the
+  computer busy.
+- The ending's start runs about 5% faster: while the graphics card is
+  behind, the port hands it larger batches of work. Busy scenes such as the
+  battle at Sentinel Tower and the ending run 1-2% faster: less bookkeeping
+  on the port's graphics thread.
+
 ## 0.7.1
 
 - Fixed the lighting "breaking" in some places (GitHub issue #3): after the

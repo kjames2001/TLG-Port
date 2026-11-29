@@ -17,11 +17,12 @@ const RENDER_SIZES: [(u32, u32); 6] = [(1280, 720), (1600, 900), (1920, 1080), (
 /// launcher, clipped to the monitor's work area).
 const WINDOW_SIZES: [(u32, u32); 5] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-fn cap_name(c: FrameCap) -> &'static str {
+fn cap_name(c: FrameCap) -> String {
     match c {
-        FrameCap::Game => "30 fps",
-        FrameCap::Fps60 => "60 fps",
-        FrameCap::Off => "Uncapped (Not recommended)",
+        FrameCap::Game => "30 fps".into(),
+        FrameCap::Fps60 => "60 fps".into(),
+        FrameCap::Fps(n) => format!("{n} fps"),
+        FrameCap::Off => "Uncapped (Not recommended)".into(),
     }
 }
 
@@ -186,7 +187,9 @@ pub fn show(_ctx: &egui::Context, app: &mut App, ui: &mut egui::Ui) {
             DisplayMode::Borderless => (m.width, m.height),
             DisplayMode::Windowed => settings::window_size(&app.settings, m.work),
         };
-        let (dw, dh) = settings::render_size_for(area.0, area.1);
+        // (In the picture's shape: PC Settings `aspect_ratio`, automatic the
+        // display's.)
+        let (dw, dh) = settings::render_size_for(area.0, area.1, settings::aspect_of(&app.settings));
         let mut renders: Vec<Option<(u32, u32)>> = vec![None];
         renders.extend(RENDER_SIZES.iter().map(|&r| Some(r)));
         if let Some(r) = app.settings.render_resolution.filter(|r| !RENDER_SIZES.contains(r)) {
