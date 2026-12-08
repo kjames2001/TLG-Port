@@ -430,6 +430,23 @@ pub fn init() -> Result<(), String> {
         if device_fault {
             dexts.push(ash::ext::device_fault::NAME.as_ptr());
         }
+        // RADV (Mesa 26.3 and later) builds its pixel shader epilog cache only
+        // when an extended dynamic state 3 feature is on at the device's
+        // creation. With the core dynamic depth test enable and a depth-writing
+        // pixel shader the first draw that needs an epilog reads the unbuilt
+        // cache (a null read in radv_shader_part_cache_get, inside vkCmdDraw).
+        // One of those features switches the cache on; no pipeline lists an
+        // extended dynamic state, so their states stay as they were given.
+        let mut eds3_supported = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        if has_ext(ash::ext::extended_dynamic_state3::NAME) {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut eds3_supported);
+            instance.get_physical_device_features2(pdev, &mut f2);
+        }
+        let eds3 = eds3_supported.extended_dynamic_state3_alpha_to_coverage_enable != 0;
+        let mut eds3_features = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default().extended_dynamic_state3_alpha_to_coverage_enable(true);
+        if eds3 {
+            dexts.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
+        }
         let checkpoints = std::env::var("TLG_GPU_DIAG").is_ok_and(|v| v != "0") && has_ext(ash::nv::device_diagnostic_checkpoints::NAME);
         if checkpoints {
             dexts.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
@@ -463,12 +480,18 @@ pub fn init() -> Result<(), String> {
         if device_fault {
             dci = dci.push_next(&mut fault_features);
         }
+        if eds3 {
+            dci = dci.push_next(&mut eds3_features);
+        }
         if up_dev.mutable_descriptor {
             dci = dci.push_next(&mut mdt);
         }
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
         super::upscale::device_created(&instance, pdev, &device, qf, if two_queues { 2 } else { 1 });
         crate::info!("Vulkan diagnostics: device fault reports {device_fault}, checkpoints {checkpoints} (TLG_GPU_DIAG)");
+        if eds3 {
+            crate::info!("Vulkan extended dynamic state 3: alpha to coverage enable on (RADV's pixel shader epilog cache)");
+        }
         crate::info!(
             "Vulkan robustness: robustBufferAccess, robustness2 {} (buffer {}, image {}, null descriptors {})",
             has_robust2,
